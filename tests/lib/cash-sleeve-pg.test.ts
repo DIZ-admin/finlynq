@@ -180,11 +180,19 @@ describe.runIf(process.env.FINLYNQ_CASH_PG_TEST === "1")("cash sleeves on dispos
     expect((await pool!.query("SELECT count(*) FROM portfolio_holdings")).rows[0].count).toBe("1");
   });
 
-  it("preserves legacy null-symbol matching without crossing user/account/currency boundaries", async () => {
+  it.each([
+    { scope: "user", user: "other", account: 1, currency: "CAD" },
+    { scope: "account", user: "fixture", account: 2, currency: "CAD" },
+    { scope: "currency", user: "fixture", account: 1, currency: "USD" },
+  ])("preserves legacy null-symbol matching without crossing the $scope boundary", async ({ user, account, currency }) => {
     await pool!.query("INSERT INTO accounts(id,user_id,currency) VALUES (2,'fixture','CAD')");
     await pool!.query(`INSERT INTO portfolio_holdings(user_id,account_id,currency,is_cash,symbol_ct)
       VALUES ('other',1,'CAD',true,'other'), ('fixture',2,'CAD',true,'other'),
       ('fixture',1,'USD',true,'other'), ('fixture',1,'CAD',false,'equity')`);
+    // Insert the out-of-scope legacy candidate first: an unscoped NULL-symbol
+    // OR branch would select its lower ID instead of the valid legacy sleeve.
+    await pool!.query(`INSERT INTO portfolio_holdings(user_id,account_id,currency,is_cash,symbol_ct)
+      VALUES ($1,$2,$3,false,NULL)`, [user, account, currency]);
     const { rows } = await pool!.query(`INSERT INTO portfolio_holdings
       (user_id,account_id,currency,is_cash) VALUES ('fixture',1,'CAD',false) RETURNING id`);
     expect(await getOrCreateCashHolding("fixture", 1, null)).toBe(rows[0].id);

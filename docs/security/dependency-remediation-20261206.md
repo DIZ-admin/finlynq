@@ -117,8 +117,8 @@ its green status was not approval. All three were validated against source:
 - Coverage reproduction detects support for the negated Web Storage option
   rather than sending an unsupported flag to Node 20. CI uses the same command.
 - `tests/lib/cash-sleeve-pg.test.ts` creates only its own loopback-bound,
-  tmpfs-backed PostgreSQL 16.16 container, ignores DATABASE_URL, and removes the
-  exact newly-created container after success/failure. It pins a local Docker
+  tmpfs-backed PostgreSQL 16.16 container, ignores DATABASE_URL, and cleans only
+  the exact owned container (unconfirmed cleanup is an explicit test failure). It pins a local Docker
   Unix socket (ignoring inherited remote contexts), uses per-run database/role/
   ephemeral password, and verifies database/role/cluster identity before any DDL.
   The preassigned name and ownership label survive a timed-out launch and allow
@@ -137,11 +137,17 @@ its green status was not approval. All three were validated against source:
   These are real helper/PG/ambient
   transaction tests, not a full API-route, real-DEK or live-image acceptance claim.
   CI runs this explicitly with FINLYNQ_CASH_PG_TEST=1, separately from the default
-  suite (where the five tests skip without starting Docker).
-- Final follow-up full V8 suite: **2568 passed / 78 skipped**, 250 files passed /
-  2 skipped; the five extra skips are this separately-executed PG lane, not new
+  suite (where the seven tests skip without starting Docker).
+- Completed CodeRabbit re-review of 0d61ce35 reported only a test-coverage
+  nitpick: legacy NULL-symbol rows were missing from the wrong-scope fixtures.
+  Added independent wrong-user/account/currency cases, preserving explicit-cash
+  fixtures. Mutation proof: deliberately unscoped legacy OR branch fails all
+  three cases; restored production predicate passes all ten checks. Production
+  source is unchanged by this test-only follow-up.
+- Final follow-up full V8 suite: **2568 passed / 80 skipped**, 250 files passed /
+  2 skipped; the seven extra skips are this separately-executed PG lane, not new
   quarantine. Coverage: lines **40.20%**, statements 39.65%, branches 33.46%,
-  functions 43.81%. Explicit fixture run: **8 passed** (5 PG + 3 identity checks),
+  functions 43.81%. Explicit fixture run: **10 passed** (7 PG + 3 identity checks),
   even with a deliberately invalid inherited DOCKER_HOST/DOCKER_CONTEXT. Strict
   TypeScript, focused ESLint, production build and isolated XLSX smoke: PASS.
 
