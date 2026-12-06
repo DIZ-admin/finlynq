@@ -101,6 +101,11 @@ jobs:
           NEXTAUTH_SECRET: ci-secret-placeholder
           NEXTAUTH_URL: http://localhost:3000
 
+      - name: Verify isolated standalone ExcelJS dependencies
+        run: node scripts/check-excel-security-standalone.mjs
+        env:
+          TMPDIR: ${{ runner.temp }}
+
       - name: Create test database
         # The real-Postgres aggregator harness (tests/helpers/portfolio-fixtures.ts)
         # refuses any DATABASE_URL whose DB name lacks `_test`. Those suites are

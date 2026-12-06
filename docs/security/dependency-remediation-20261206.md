@@ -51,8 +51,13 @@ clean `npm ci` fixed both consumers. Check the resolved tree, not just the manif
   **40.19%**, statements 39.64%, branches 33.45%, functions 43.81%; these are
   measured scope results, not a high-coverage or live-security claim.
 - Production Next.js build and strict TypeScript: **PASS**.
-- Standalone-traced ExcelJS/Unzipper/both Glob consumers plus in-memory XLSX
-  round-trip: **PASS**, no dependency fallback outside standalone allowed.
+- Independent review caught that checking only the named entrypoints did not
+  guard their deeper imports. The corrected smoke copies the dependency artifact
+  outside the checkout with NODE_PATH/NODE_OPTIONS cleared and guards every CJS
+  resolution against realpath escape; the in-memory XLSX round-trip passes there.
+  Runtime evidence/secret-file classes are excluded by metadata before copying
+  (a local traced log is not read/copied; Docker already excludes *.log).
+  This is dependency-resolution acceptance, not an OS sandbox or image acceptance.
 - Whole-tree ESLint: zero errors, 208 warnings; focused changed-file ESLint PASS.
 - All load-bearing invariants: **PASS**. `git diff --check`: PASS.
 - `npm audit --omit=dev`: **zero findings**. This is a source/lock dependency
@@ -99,7 +104,7 @@ Commands (set TMPDIR to the approved scratch directory on managed hosts):
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
-NODE_OPTIONS=--no-experimental-webstorage npm test
+NODE_OPTIONS=--no-experimental-webstorage npm run test:coverage
 npm run build
 node scripts/check-excel-security-standalone.mjs
 npm run lint
