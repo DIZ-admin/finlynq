@@ -68,7 +68,7 @@
     "@types/pg": "^8.20.0",
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "@vitest/coverage-v8": "^4.1.2",
+    "@vitest/coverage-v8": "^4.1.12",
     "babel-plugin-react-compiler": "1.0.0",
     "drizzle-kit": "^0.31.9",
     "eslint": "^9",
@@ -78,7 +78,7 @@
     "tailwindcss": "^4",
     "tsx": "^4.22.5",
     "typescript": "^5",
-    "vitest": "^4.1.2"
+    "vitest": "^4.1.12"
   },
   "overrides": {
     "hono": "^4.12.34",
@@ -86,7 +86,17 @@
     "postcss": "^8.5.25",
     "sharp": "^0.35.5",
     "exceljs": {
-      "uuid": "11.1.1"
+      "uuid": "11.1.1",
+      "unzipper": "0.12.5"
+    },
+    "archiver-utils": {
+      "glob": "14.0.6"
+    },
+    "@ts-morph/common": {
+      "minimatch": "11.0.10"
+    },
+    "@esbuild-kit/core-utils": {
+      "esbuild": "0.25.12"
     }
   },
   "description": "Open-source personal finance app with native MCP server",
