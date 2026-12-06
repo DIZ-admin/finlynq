@@ -84,7 +84,12 @@ export default defineConfig({
     exclude: [...configDefaults.exclude, ...QUARANTINE],
     coverage: {
       provider: "v8",
-      include: ["src/lib/**", "shared/**"],
+      // Limit collection to executable source. Vitest 4 otherwise attempts
+      // to parse README.md under these directories as JavaScript.
+      include: [
+        "src/lib/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+        "shared/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+      ],
       reporter: ["text", "text-summary"],
     },
     // Component tests use jsdom via inline config

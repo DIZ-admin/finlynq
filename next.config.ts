@@ -54,7 +54,10 @@ const nextConfig: NextConfig = {
     // CI also runs `tsc --noEmit`; this is defense in depth.
     ignoreBuildErrors: false,
   },
-  serverExternalPackages: ["pg", "pdf-parse", "@napi-rs/canvas"],
+  // Keep ExcelJS's CommonJS loader intact: Unzipper has optional S3 entrypoints
+  // whose lazy AWS SDK require must not become a mandatory Turbopack dependency.
+  // Standalone tracing still includes the installed ExcelJS dependency tree.
+  serverExternalPackages: ["pg", "pdf-parse", "@napi-rs/canvas", "exceljs"],
   // Compile .ts workspace packages directly (they ship source, not dist).
   transpilePackages: ["@finlynq/import-connectors"],
   distDir: process.env.NEXT_DIST_DIR || ".next",
