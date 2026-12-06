@@ -32,7 +32,7 @@
  */
 
 import { db, schema } from "@/db";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { buildNameFields } from "@/lib/crypto/encrypted-columns";
 import { resolveOrCreateSecurity } from "@/lib/securities/resolve";
 
@@ -77,20 +77,19 @@ export async function isInvestmentAccount(userId: string, accountId: number | nu
 
 /**
  * Find or create the per-account cash sleeve holding. Match criteria
- * intentionally broad: any holding on (user, account) with `symbol IS NULL`
- * AND `currency = accounts.currency` qualifies. This covers both literal-
- * named 'Cash' rows AND currency-coded cash sleeves that import connectors
- * mint with the account currency (named after the account+currency rather
- * than 'Cash'). When multiple match, prefer the literally-named 'Cash' row,
- * tie-breaking on the lowest id for determinism (issue #30 — without this,
+ * intentionally broad: a holding on (user, account) with explicit `isCash=true`
+ * OR legacy `symbol_ct IS NULL`, AND `currency = accounts.currency` qualifies.
+ * Explicit cash sleeves may have encrypted currency-coded symbols after symbol
+ * repair. Reuse them on repeated backfill as well as legacy unnamed symbols.
+ * When multiple match, pick the lowest id for determinism (issue #30 — without this,
  * the insert path fires on every cash transfer, creating duplicate rows or
  * blowing up on partial-unique-index conflicts with stale soft-deletes).
  *
  * DEK is optional — when absent, name_ct/name_lookup stay NULL and get
  * filled lazily on next login via the resolver's DEK-backed pass.
  *
- * Concurrency: 23505 (unique_violation) on the insert means a concurrent
- * writer beat us; we re-SELECT with the same broad criteria.
+ * Concurrency: INSERT ON CONFLICT DO NOTHING, then re-SELECT the winner.
+ * Catching 23505 cannot recover inside an already-aborted PG transaction.
  */
 export async function getOrCreateCashHolding(
   userId: string,
@@ -107,14 +106,16 @@ export async function getOrCreateCashHolding(
     .get();
   const currency = acct?.currency ?? "CAD";
 
-  // Stream D Phase 4 — plaintext name/symbol dropped. Match the cash sleeve
-  // by accountId + symbol_ct IS NULL + matching currency. Identify the
-  // canonical cash row via its (currency, symbol_ct IS NULL) combo. Order
-  // is now arbitrary across multiple cash candidates — pick lowest id.
+  // Match explicit cash sleeves regardless of encrypted symbol, retaining
+  // legacy null-symbol sleeves. User/account/currency boundaries apply to
+  // both branches, including the recovery lookup after an insert race.
   const matchCashSleeve = and(
     eq(schema.portfolioHoldings.userId, userId),
     eq(schema.portfolioHoldings.accountId, accountId),
-    sql`${schema.portfolioHoldings.symbolCt} IS NULL`,
+    or(
+      eq(schema.portfolioHoldings.isCash, true),
+      sql`${schema.portfolioHoldings.symbolCt} IS NULL`,
+    ),
     eq(schema.portfolioHoldings.currency, currency),
   );
 
@@ -136,59 +137,56 @@ export async function getOrCreateCashHolding(
     isCash: true,
     currency,
   });
-  try {
-    const inserted = await db
-      .insert(schema.portfolioHoldings)
-      .values({
-        userId,
-        accountId,
-        currency,
-        isCrypto: 0,
-        isCash: true,
-        securityId,
-        note: "auto-created for cash sleeve",
-        ...enc,
-      })
-      .returning({ id: schema.portfolioHoldings.id });
-    const id = Array.isArray(inserted) ? inserted[0]?.id : (inserted as { id?: number } | undefined)?.id;
-    if (id != null) {
-      // Issue #205 — dual-write holding_accounts pairing. The cash sleeve is
-      // the highest-traffic auto-create site (every first transaction in a
-      // newly-flagged investment account); without the pairing, the sleeve is
-      // invisible to every aggregator and `accounts.balance` resolves to a
-      // misleading 0/negative number. is_primary=true mirrors the legacy
-      // portfolio_holdings.account_id column. On pairing failure, DELETE the
-      // orphan portfolio_holdings row — a Cash sleeve we can't pair with the
-      // account is worse than no sleeve (the next call retries cleanly).
-      try {
-        await db
-          .insert(schema.holdingAccounts)
-          .values({
-            holdingId: id,
-            accountId,
-            userId,
-            qty: 0,
-            costBasis: 0,
-            isPrimary: true,
-          })
-          .onConflictDoNothing();
-      } catch (pairingErr) {
-        await db
-          .delete(schema.portfolioHoldings)
-          .where(
-            and(
-              eq(schema.portfolioHoldings.id, id),
-              eq(schema.portfolioHoldings.userId, userId),
-            ),
-          );
-        throw pairingErr;
-      }
-      return id;
+  const inserted = await db
+    .insert(schema.portfolioHoldings)
+    .values({
+      userId,
+      accountId,
+      currency,
+      isCrypto: 0,
+      isCash: true,
+      securityId,
+      note: "auto-created for cash sleeve",
+      ...enc,
+    })
+    // ON CONFLICT avoids poisoning an enclosing PostgreSQL transaction.
+    // Re-read the winner below with the exact same user/account/currency scope.
+    .onConflictDoNothing()
+    .returning({ id: schema.portfolioHoldings.id });
+  const id = Array.isArray(inserted) ? inserted[0]?.id : (inserted as { id?: number } | undefined)?.id;
+  if (id != null) {
+    // Issue #205 — dual-write holding_accounts pairing. The cash sleeve is
+    // the highest-traffic auto-create site (every first transaction in a
+    // newly-flagged investment account); without the pairing, the sleeve is
+    // invisible to every aggregator and `accounts.balance` resolves to a
+    // misleading 0/negative number. is_primary=true mirrors the legacy
+    // portfolio_holdings.account_id column. On pairing failure, DELETE the
+    // orphan portfolio_holdings row — a Cash sleeve we can't pair with the
+    // account is worse than no sleeve (the next call retries cleanly).
+    try {
+      await db
+        .insert(schema.holdingAccounts)
+        .values({
+          holdingId: id,
+          accountId,
+          userId,
+          qty: 0,
+          costBasis: 0,
+          isPrimary: true,
+        })
+        .onConflictDoNothing();
+    } catch (pairingErr) {
+      await db
+        .delete(schema.portfolioHoldings)
+        .where(
+          and(
+            eq(schema.portfolioHoldings.id, id),
+            eq(schema.portfolioHoldings.userId, userId),
+          ),
+        );
+      throw pairingErr;
     }
-  } catch (err) {
-    // 23505 = unique_violation — concurrent writer beat us. Re-SELECT.
-    const code = (err as { code?: string }).code;
-    if (code !== "23505") throw err;
+    return id;
   }
 
   const after = await db

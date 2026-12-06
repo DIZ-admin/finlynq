@@ -8,10 +8,11 @@ The delivery branch is rebased logically onto the current fork main by replaying
 the two deployed prerequisite commits (`1c49953c`, `723b37c8`) before this patch.
 They preserve the already-running atomic investment-account creation/conversion
 hotfix and clean-install lock repair, which were absent from fork main. Their
-source and tests are carried unchanged, not silently rolled back or described as
-new dependency-only work. Real-PostgreSQL acceptance of the inherited hotfix is
-not proven by this receipt's database-free tests; the existing DB gate/quarantine
-is unchanged. A PR or green CI does not authorize merge or rollout.
+source and tests were initially replayed unchanged, not silently rolled back or
+represented as new dependency-only work. The follow-up below fixes review-found
+cash-sleeve issues in that inherited path. Its narrow disposable-PostgreSQL tests
+are not full route/live acceptance; the older opt-in DB fixture remains inactive
+and quarantine is unchanged. A PR or green CI does not authorize merge or rollout.
 
 ## Changes
 
@@ -30,8 +31,9 @@ is unchanged. A PR or green CI does not authorize merge or rollout.
   to resolve it eagerly; externalizing preserves the native CommonJS loader
   without adding an unused AWS SDK. The standalone package trace is checked
   explicitly, with parent-project fallback rejected.
-- Business logic, DB/migrations, financial records, profile configuration,
-  credentials and running services were not changed.
+- The dependency patch itself did not change business logic. The reviewed
+  follow-up below corrects the cash-sleeve helper. No migration, financial-record
+  access, profile/credential mutation or running-service change is included.
 
 A nested `exceljs -> archiver-utils -> glob` override resolved only one hoisted
 consumer in the initial trial. Root-level **archiver-utils-scoped** override plus
@@ -46,7 +48,7 @@ clean `npm ci` fixed both consumers. Check the resolved tree, not just the manif
   absolute-ignore advisory reproducer, document previews, structured cells,
   transaction mapping/sign flip, corrupt/missing-sheet rejection, ZIP round-trip,
   Unzipper Open/Parse and ExcelJS streaming writer/reader compatibility.
-- Final full suite with V8 coverage: **2565 passed, 73 skipped**, 249 test files
+- Dependency-baseline full suite with V8 coverage: **2565 passed, 73 skipped**, 249 test files
   passed / 2 skipped. Existing quarantine was not expanded. Line coverage
   **40.19%**, statements 39.64%, branches 33.45%, functions 43.81%; these are
   measured scope results, not a high-coverage or live-security claim.
@@ -100,11 +102,55 @@ The first extra streaming test used a document-writer archive and failed with
 the candidate failed identically. The supported streaming-writer/reader pair
 passes; this change does not claim to repair that pre-existing ExcelJS limit.
 
+## PR review follow-up: cash-sleeve correctness
+
+CodeRabbit review on `109d54e5` completed with one Major/two Minor findings;
+its green status was not approval. All three were validated against source:
+
+- Cash-sleeve lookup now accepts explicit `isCash=true` with encrypted
+  currency-coded symbols as well as legacy null symbols. The shared lookup
+  keeps user/account/currency boundaries in both the initial and recovery read.
+  Repeated backfill remains enabled, including normal investment-account edits.
+- Insert uses `ON CONFLICT DO NOTHING` then reads the winner. Catching a 23505
+  cannot make the enclosing PostgreSQL transaction usable again; unexpected
+  database errors still propagate and roll back the enclosing operation.
+- Coverage reproduction detects support for the negated Web Storage option
+  rather than sending an unsupported flag to Node 20. CI uses the same command.
+- `tests/lib/cash-sleeve-pg.test.ts` creates only its own loopback-bound,
+  tmpfs-backed PostgreSQL 16.16 container, ignores DATABASE_URL, and removes the
+  exact newly-created container after success/failure. It pins a local Docker
+  Unix socket (ignoring inherited remote contexts), uses per-run database/role/
+  ephemeral password, and verifies database/role/cluster identity before any DDL.
+  The preassigned name and ownership label survive a timed-out launch and allow
+  bounded cleanup retry without stopping someone else's container. It never
+  invokes the older shared fixture or connects to deployed/private databases.
+- Original helper RED: 2 failures / 3 passes (currency-coded sleeve and race).
+  Corrected helper GREEN: **5 passes** on real PostgreSQL, including legacy
+  matching and user/account/currency boundaries, new sleeve+pairing, deterministic
+  second-connection race within a transaction, repeated repair/edit and later
+  failure rollback. No labeled fixture containers remained after execution.
+- The schema is minimal/synthetic; securities resolution is mocked to its
+  null-DEK behavior solely to inject a committed winner between SELECT/INSERT,
+  and diagnostics observation is disabled. The synthetic schema includes cash
+  and name-lookup unique indexes; the race winner has a real account pairing.
+  Three always-on negative identity checks reject mismatched database/role/cluster.
+  These are real helper/PG/ambient
+  transaction tests, not a full API-route, real-DEK or live-image acceptance claim.
+  CI runs this explicitly with FINLYNQ_CASH_PG_TEST=1, separately from the default
+  suite (where the five tests skip without starting Docker).
+- Final follow-up full V8 suite: **2568 passed / 78 skipped**, 250 files passed /
+  2 skipped; the five extra skips are this separately-executed PG lane, not new
+  quarantine. Coverage: lines **40.20%**, statements 39.65%, branches 33.46%,
+  functions 43.81%. Explicit fixture run: **8 passed** (5 PG + 3 identity checks),
+  even with a deliberately invalid inherited DOCKER_HOST/DOCKER_CONTEXT. Strict
+  TypeScript, focused ESLint, production build and isolated XLSX smoke: PASS.
+
 Commands (set TMPDIR to the approved scratch directory on managed hosts):
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
-NODE_OPTIONS=--no-experimental-webstorage npm run test:coverage
+NODE_OPTIONS="$(node -p 'process.allowedNodeEnvironmentFlags.has("--no-experimental-webstorage") ? "--no-experimental-webstorage" : ""')" npm run test:coverage
+NODE_OPTIONS="$(node -p 'process.allowedNodeEnvironmentFlags.has("--no-experimental-webstorage") ? "--no-experimental-webstorage" : ""')" FINLYNQ_CASH_PG_TEST=1 npm exec -- vitest run tests/lib/cash-sleeve-pg.test.ts
 npm run build
 node scripts/check-excel-security-standalone.mjs
 npm run lint
