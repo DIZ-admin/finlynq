@@ -49,10 +49,18 @@ export function normalizeInterestMethod(method?: string | null): InterestMethod 
 
 // Thrown for user-correctable inputs (payment doesn't cover interest, residual
 // >= principal). API routes map this to a 400 instead of a 500.
+//
+// `code` + `params` say the same thing as the English message so the web form
+// can show it in the user's language (`serverMessages.loanErrors.<code>`); the
+// message itself is what APIs and MCP tools return, unchanged.
 export class LoanValidationError extends Error {
-  constructor(message: string) {
+  readonly code?: string;
+  readonly params?: Record<string, string | number>;
+  constructor(message: string, code?: string, params?: Record<string, string | number>) {
     super(message);
     this.name = "LoanValidationError";
+    this.code = code;
+    this.params = params;
   }
 }
 
@@ -67,6 +75,9 @@ export type AmortizationRow = {
   // True when this row's interest came from `interestOverrides` rather than
   // the calculation. Absent on calculated rows and on manual schedules.
   interestOverridden?: boolean;
+  // True when this row's payment came from `paymentOverrides`. The interest is
+  // still calculated, so the principal and every later balance follow.
+  paymentOverridden?: boolean;
 };
 
 // One row of a user-supplied schedule. Principal (payment - interest) and the
@@ -119,6 +130,9 @@ export type LoanScheduleOptions = {
   // Term-driven mode: payment derived from term. Ignored for payment
   // derivation when paymentAmount is provided (payment-driven mode).
   termMonths?: number | null;
+  // The exact number of payments (GH #479): wins over termMonths when set, so
+  // "100 weekly payments" is 100 and never rounded through months.
+  paymentCount?: number | null;
   // Payment-driven mode: the schedule solves for the number of periods.
   paymentAmount?: number | null;
   paymentFrequency?: string | null;
@@ -129,6 +143,13 @@ export type LoanScheduleOptions = {
   // the payment is unchanged, so the principal and every later balance follow.
   // Ignored when `manualSchedule` is set.
   interestOverrides?: Record<string, number> | null;
+  // The payment actually made on specific payment dates (YYYY-MM-DD -> the
+  // whole payment for that row, any extra payment included). The interest is
+  // still calculated from the balance owed, so the principal and every later
+  // balance follow: a bigger payment shortens the loan, a smaller one (or 0, a
+  // skipped payment) adds the unpaid interest to the balance. Ignored when
+  // `manualSchedule` is set.
+  paymentOverrides?: Record<string, number> | null;
   // A complete user-supplied schedule. When non-empty it REPLACES the
   // calculation: rate, term and payment are not used to build rows.
   manualSchedule?: readonly ManualScheduleRow[] | null;
@@ -229,57 +250,81 @@ function isRealYmd(value: unknown): value is string {
  */
 export function normalizeManualSchedule(input: unknown): ManualScheduleRow[] {
   if (!Array.isArray(input) || input.length === 0) {
-    throw new LoanValidationError("A manual schedule needs at least one row");
+    throw new LoanValidationError("A manual schedule needs at least one row", "scheduleEmpty");
   }
   if (input.length > MAX_SCHEDULE_ROWS) {
-    throw new LoanValidationError(`A schedule can have at most ${MAX_SCHEDULE_ROWS} rows`);
+    throw new LoanValidationError(`A schedule can have at most ${MAX_SCHEDULE_ROWS} rows`, "scheduleTooMany", {
+      max: MAX_SCHEDULE_ROWS,
+    });
   }
   const rows = input.map((raw, i): ManualScheduleRow => {
     const r = (raw ?? {}) as Record<string, unknown>;
     const payment = Number(r.payment);
     const interest = Number(r.interest);
     if (!isRealYmd(r.date)) {
-      throw new LoanValidationError(`Row ${i + 1}: date must be a real date in YYYY-MM-DD form`);
+      throw new LoanValidationError(`Row ${i + 1}: date must be a real date in YYYY-MM-DD form`, "rowDate", {
+        row: i + 1,
+      });
     }
     if (!Number.isFinite(payment) || payment < 0) {
-      throw new LoanValidationError(`Row ${i + 1} (${r.date}): payment must be 0 or more`);
+      throw new LoanValidationError(`Row ${i + 1} (${r.date}): payment must be 0 or more`, "rowPayment", {
+        row: i + 1,
+        date: String(r.date),
+      });
     }
     if (!Number.isFinite(interest) || interest < 0) {
-      throw new LoanValidationError(`Row ${i + 1} (${r.date}): interest must be 0 or more`);
+      throw new LoanValidationError(`Row ${i + 1} (${r.date}): interest must be 0 or more`, "rowInterest", {
+        row: i + 1,
+        date: String(r.date),
+      });
     }
     return { date: r.date, payment: round2(payment), interest: round2(interest) };
   });
   rows.sort((a, b) => a.date.localeCompare(b.date));
   for (let i = 1; i < rows.length; i++) {
     if (rows[i].date === rows[i - 1].date) {
-      throw new LoanValidationError(`${rows[i].date} appears more than once`);
+      throw new LoanValidationError(`${rows[i].date} appears more than once`, "dateRepeated", {
+        date: rows[i].date,
+      });
     }
   }
   return rows;
 }
 
-/** Validate a date -> interest override map. Same error contract as above. */
-export function normalizeInterestOverrides(input: unknown): Record<string, number> {
+function normalizeDateAmountMap(input: unknown, what: "Interest" | "Payment"): Record<string, number> {
   if (input == null) return {};
   if (typeof input !== "object" || Array.isArray(input)) {
-    throw new LoanValidationError("Interest overrides must be a date to amount map");
+    throw new LoanValidationError(`${what} overrides must be a date to amount map`, "overridesShape", { what });
   }
   const entries = Object.entries(input as Record<string, unknown>);
   if (entries.length > MAX_SCHEDULE_ROWS) {
-    throw new LoanValidationError(`At most ${MAX_SCHEDULE_ROWS} interest overrides`);
+    throw new LoanValidationError(`At most ${MAX_SCHEDULE_ROWS} ${what.toLowerCase()} overrides`, "overridesTooMany", {
+      max: MAX_SCHEDULE_ROWS,
+      what,
+    });
   }
   const out: Record<string, number> = {};
   for (const [date, raw] of entries) {
     const amount = Number(raw);
     if (!isRealYmd(date)) {
-      throw new LoanValidationError(`${date} is not a real date in YYYY-MM-DD form`);
+      throw new LoanValidationError(`${date} is not a real date in YYYY-MM-DD form`, "overrideDate", { date });
     }
     if (!Number.isFinite(amount) || amount < 0) {
-      throw new LoanValidationError(`Interest for ${date} must be 0 or more`);
+      throw new LoanValidationError(`${what} for ${date} must be 0 or more`, "overrideNegative", { what, date });
     }
     out[date] = round2(amount);
   }
   return out;
+}
+
+/** Validate a date -> interest override map. Same error contract as above. */
+export function normalizeInterestOverrides(input: unknown): Record<string, number> {
+  return normalizeDateAmountMap(input, "Interest");
+}
+
+/** Validate a date -> payment override map. Same error contract as above. */
+export function normalizePaymentOverrides(input: unknown): Record<string, number> {
+  return normalizeDateAmountMap(input, "Payment");
 }
 
 /**
@@ -293,7 +338,10 @@ export function normalizeInterestOverrides(input: unknown): Record<string, numbe
  */
 export function loanScheduleExtras(
   row: object,
-): Pick<LoanScheduleOptions, "manualSchedule" | "interestOverrides" | "interestMethod" | "interestAmount"> {
+): Pick<
+  LoanScheduleOptions,
+  "manualSchedule" | "interestOverrides" | "paymentOverrides" | "interestMethod" | "interestAmount" | "paymentCount"
+> {
   const r = row as Record<string, unknown>;
   const parse = (v: unknown): unknown => {
     if (typeof v !== "string") return v ?? null;
@@ -305,16 +353,33 @@ export function loanScheduleExtras(
   };
   const manual = parse(r.manualSchedule ?? r.manual_schedule);
   const overrides = parse(r.interestOverrides ?? r.interest_overrides);
+  const payments = parse(r.paymentOverrides ?? r.payment_overrides);
+  const isMap = (v: unknown): v is Record<string, number> =>
+    !!v && typeof v === "object" && !Array.isArray(v);
   return {
     manualSchedule:
       Array.isArray(manual) && manual.length ? (manual as ManualScheduleRow[]) : null,
-    interestOverrides:
-      overrides && typeof overrides === "object" && !Array.isArray(overrides)
-        ? (overrides as Record<string, number>)
-        : null,
+    interestOverrides: isMap(overrides) ? overrides : null,
+    paymentOverrides: isMap(payments) ? payments : null,
     interestMethod: normalizeInterestMethod((r.interestMethod ?? r.interest_method) as string | null),
     interestAmount: toAmount(r.interestAmount ?? r.interest_amount),
+    paymentCount: toCount(r.paymentCount ?? r.payment_count),
   };
+}
+
+function toCount(v: unknown): number | null {
+  const n = toAmount(v);
+  return n != null && n > 0 ? Math.round(n) : null;
+}
+
+/**
+ * How many payments a term-driven schedule has: the exact count when the loan
+ * stores one, else the term in months at this frequency. Null = no term given.
+ */
+export function termPeriods(opts: Pick<LoanScheduleOptions, "termMonths" | "paymentCount">, periodsPerYear: number): number | null {
+  if (opts.paymentCount != null && opts.paymentCount > 0) return Math.max(1, Math.round(opts.paymentCount));
+  if (opts.termMonths != null && opts.termMonths > 0) return Math.max(1, Math.round((opts.termMonths * periodsPerYear) / 12));
+  return null;
 }
 
 function toAmount(v: unknown): number | null {
@@ -361,7 +426,7 @@ function typicalPayment(rows: readonly ManualScheduleRow[]): number {
 // (negative when a payment did not cover its interest, so the balance grows),
 // capped at the balance left so a final over-payment cannot go below zero.
 function buildManualSchedule(opts: LoanScheduleOptions): LoanSummary {
-  if (opts.principal <= 0) throw new LoanValidationError("Principal must be greater than 0");
+  if (opts.principal <= 0) throw new LoanValidationError("Principal must be greater than 0", "principal");
   const rows = normalizeManualSchedule(opts.manualSchedule);
   const freq = normalizeFrequency(opts.paymentFrequency);
   const periodsPerYear = PERIODS_PER_YEAR[freq];
@@ -439,6 +504,7 @@ export function calculatePeriodPayment(
 export function buildLoanSchedule(opts: LoanScheduleOptions): LoanSummary {
   if (opts.manualSchedule && opts.manualSchedule.length) return buildManualSchedule(opts);
   const overrides = opts.interestOverrides ?? null;
+  const paymentOverrides = opts.paymentOverrides ?? null;
   const freq = normalizeFrequency(opts.paymentFrequency);
   const periodsPerYear = PERIODS_PER_YEAR[freq];
   const method = normalizeInterestMethod(opts.interestMethod);
@@ -449,9 +515,9 @@ export function buildLoanSchedule(opts: LoanScheduleOptions): LoanSummary {
   const residual = Math.max(0, opts.residualValue ?? 0);
   const principal = opts.principal;
 
-  if (principal <= 0) throw new LoanValidationError("Principal must be greater than 0");
+  if (principal <= 0) throw new LoanValidationError("Principal must be greater than 0", "principal");
   if (residual >= principal) {
-    throw new LoanValidationError("Residual value must be less than the principal");
+    throw new LoanValidationError("Residual value must be less than the principal", "residual");
   }
 
   const stated = opts.interestAmount;
@@ -460,6 +526,7 @@ export function buildLoanSchedule(opts: LoanScheduleOptions): LoanSummary {
       method === "flat"
         ? "Enter the interest charged with each payment"
         : "Enter the total interest for the whole loan",
+      method === "flat" ? "flatNeedsInterest" : "totalNeedsInterest",
     );
   }
   const flat = method === "flat" ? (stated as number) : 0;
@@ -471,22 +538,22 @@ export function buildLoanSchedule(opts: LoanScheduleOptions): LoanSummary {
     const total = stated as number;
     const owed = principal - residual + total;
     let n: number;
-    if (opts.termMonths != null && opts.termMonths > 0) {
-      n = Math.max(1, Math.round((opts.termMonths * periodsPerYear) / 12));
+    const fromTerm = termPeriods(opts, periodsPerYear);
+    if (fromTerm != null) {
+      n = fromTerm;
     } else if (opts.paymentAmount != null && opts.paymentAmount > 0) {
       n = Math.max(1, Math.round(owed / opts.paymentAmount));
     } else {
-      throw new LoanValidationError("Either a term or a payment amount is required");
+      throw new LoanValidationError("Either a term or a payment amount is required", "termOrPayment");
     }
     payment = owed / n;
     r = solvePeriodRate(principal, payment, n, residual);
   } else if (method === "flat" && !(opts.paymentAmount != null && opts.paymentAmount > 0)) {
     // Term-driven flat loan: equal principal each period plus the fixed interest.
-    const termMonths = opts.termMonths ?? 0;
-    if (termMonths <= 0) {
-      throw new LoanValidationError("Either a term or a payment amount is required");
+    const n = termPeriods(opts, periodsPerYear);
+    if (n == null) {
+      throw new LoanValidationError("Either a term or a payment amount is required", "termOrPayment");
     }
-    const n = Math.max(1, Math.round((termMonths * periodsPerYear) / 12));
     payment = (principal - residual) / n + flat;
   } else if (method === "flat") {
     payment = opts.paymentAmount as number;
@@ -494,6 +561,8 @@ export function buildLoanSchedule(opts: LoanScheduleOptions): LoanSummary {
       throw new LoanValidationError(
         `Payment of ${round2(payment + extra)} does not cover the interest of ${round2(flat)} ` +
           "charged with each payment; the loan will never be paid off. Increase the payment.",
+        "flatPaymentTooLow",
+        { payment: round2(payment + extra), interest: round2(flat) },
       );
     }
   } else if (opts.paymentAmount != null && opts.paymentAmount > 0) {
@@ -503,16 +572,17 @@ export function buildLoanSchedule(opts: LoanScheduleOptions): LoanSummary {
     if (payment + extra <= firstInterest) {
       throw new LoanValidationError(
         `Payment of ${round2(payment + extra)} does not cover the first period's interest ` +
-          `(${round2(firstInterest)}); the loan will never amortize. Increase the payment.`
+          `(${round2(firstInterest)}); the loan will never amortize. Increase the payment.`,
+        "paymentTooLow",
+        { payment: round2(payment + extra), interest: round2(firstInterest) },
       );
     }
   } else {
     // Term-driven: derive the payment from the term.
-    const termMonths = opts.termMonths ?? 0;
-    if (termMonths <= 0) {
-      throw new LoanValidationError("Either a term or a payment amount is required");
+    const n = termPeriods(opts, periodsPerYear);
+    if (n == null) {
+      throw new LoanValidationError("Either a term or a payment amount is required", "termOrPayment");
     }
-    const n = Math.max(1, Math.round((termMonths * periodsPerYear) / 12));
     payment = calculatePeriodPayment(principal, r, n, residual);
   }
 
@@ -530,7 +600,8 @@ export function buildLoanSchedule(opts: LoanScheduleOptions): LoanSummary {
   for (let i = 1; balance - residual > 0.01; i++) {
     if (i > maxPeriods) {
       throw new LoanValidationError(
-        "Payment barely covers interest — payoff exceeds 100 years. Increase the payment."
+        "Payment barely covers interest — payoff exceeds 100 years. Increase the payment.",
+        "over100Years",
       );
     }
     const date = periodDate(start, i, freq);
@@ -540,7 +611,13 @@ export function buildLoanSchedule(opts: LoanScheduleOptions): LoanSummary {
     const override = overrides ? overrides[ymd(date)] : undefined;
     const overridden = typeof override === "number" && Number.isFinite(override) && override >= 0;
     const interest = overridden ? override : method === "flat" ? flat : balance * r;
-    let principalPortion = payment - interest + extra;
+    // A payment the user set for this date replaces the regular payment AND
+    // the extra payment; the interest above is still the calculated one, so
+    // what is left over is principal (negative when it did not cover the
+    // interest, which then adds to the balance).
+    const paid = paymentOverrides ? paymentOverrides[ymd(date)] : undefined;
+    const paymentOverridden = typeof paid === "number" && Number.isFinite(paid) && paid >= 0;
+    let principalPortion = paymentOverridden ? paid - interest : payment - interest + extra;
     if (principalPortion > balance - residual) principalPortion = balance - residual;
 
     const actualPayment = interest + principalPortion;
@@ -557,9 +634,10 @@ export function buildLoanSchedule(opts: LoanScheduleOptions): LoanSummary {
       payment: round2(actualPayment),
       principal: round2(principalPortion),
       interest: round2(interest),
-      extraPayment: round2(Math.min(extra, Math.max(principalPortion, 0))),
+      extraPayment: paymentOverridden ? 0 : round2(Math.min(extra, Math.max(principalPortion, 0))),
       balance: round2(Math.max(balance, 0)),
       ...(overridden ? { interestOverridden: true } : {}),
+      ...(paymentOverridden ? { paymentOverridden: true } : {}),
     });
   }
 

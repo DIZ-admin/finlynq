@@ -230,6 +230,7 @@ export function passwordResetEmail(email: string, token: string) {
   const html = baseLayout(
     "Reset your password",
     `<p style="color:#3f3f46;line-height:1.6">We received a request to reset your password. Click below to choose a new one.</p>
+     <p style="color:#3f3f46;line-height:1.6"><strong>Resetting erases all the data in your account.</strong> Finlynq encrypts your data with your password and keeps no recovery key, so the old data can't be unlocked with a new password. If you remember your password, just sign in instead.</p>
      ${buttonHtml("Reset Password", url)}
      <p style="color:#71717a;font-size:13px">This link expires in 1 hour. If you didn't request this, you can ignore this email.</p>
      <p style="color:#71717a;font-size:13px">If the button doesn't work:<br>
@@ -239,7 +240,7 @@ export function passwordResetEmail(email: string, token: string) {
     to: email,
     subject: "Password reset — Finlynq",
     html,
-    text: `Reset your password by visiting: ${url}`,
+    text: `Reset your password by visiting: ${url}\n\nResetting erases all the data in your account: Finlynq encrypts it with your password and keeps no recovery key. The link expires in 1 hour.`,
   };
 }
 
@@ -401,14 +402,17 @@ export function feedbackReplyNotificationEmail(opts: {
   body: string;
   userId: string;
   userLabel?: string | null;
+  /** The reply reopened a resolved ticket. */
+  reopened?: boolean;
 }): EmailMessage {
   const to = opts.to;
   const safeType = escapeHtml(opts.feedbackType || "feedback");
   const safeBody = escapeHtml(opts.body).replace(/\n/g, "<br>");
   const safeUser = escapeHtml(opts.userLabel || opts.userId);
   const reviewUrl = `${APP_URL()}/admin/feedback`;
+  const reopenedNote = opts.reopened ? " (reopened)" : "";
   const html = baseLayout(
-    `New reply on ${safeType} feedback`,
+    `New reply on ${safeType} feedback${reopenedNote}`,
     `<table style="width:100%;border-collapse:collapse;color:#3f3f46;font-size:14px;margin-bottom:16px">
        <tr><td style="padding:4px 0;color:#71717a;width:90px">Thread</td><td style="padding:4px 0"><strong>#${opts.feedbackId}</strong> (${safeType})</td></tr>
        <tr><td style="padding:4px 0;color:#71717a">From</td><td style="padding:4px 0">${safeUser}</td></tr>
@@ -418,9 +422,9 @@ export function feedbackReplyNotificationEmail(opts: {
   );
   return {
     to,
-    subject: `[Finlynq feedback] reply on #${opts.feedbackId}`,
+    subject: `[Finlynq feedback] reply on #${opts.feedbackId}${reopenedNote}`,
     html,
-    text: `New reply on feedback #${opts.feedbackId} (${opts.feedbackType || "feedback"}) from ${opts.userLabel || opts.userId}:\n\n${opts.body}`,
+    text: `New reply on feedback #${opts.feedbackId} (${opts.feedbackType || "feedback"})${reopenedNote} from ${opts.userLabel || opts.userId}:\n\n${opts.body}`,
   };
 }
 

@@ -39,7 +39,6 @@ const QUARANTINE = [
   "tests/auth/wipe-clears-mfa.test.ts",
   // Pricing / rebuild unit suites (stale assertions, mock export drift)
   "tests/crypto-cache-ttl.test.ts",
-  "tests/crypto-yahoo-ticker.test.ts",
   "tests/rebuild-progress-registry.test.ts",
   "tests/upgrade-staging-encryption.test.ts",
   // Real-Postgres aggregator harness (needs a seeded *_test database)
@@ -65,6 +64,8 @@ export default defineConfig({
   test: {
     globals: true,
     environment: "node",
+    // next-intl hooks render the real English catalog (docs/localization.md).
+    setupFiles: ["tests/setup/intl.ts"],
     // FINLYNQ-271 — run test FILES sequentially (not in parallel workers). The
     // DB-gated suites (readonly-contract, upload-statement-idempotency,
     // reconcile-flow-eval) share ONE `finlynq_test` database and each calls

@@ -10,9 +10,16 @@
  *
  * Empty-state messages distinguish "no snapshots yet" (cron hasn't
  * run / backfill not done) from "no data in this range".
+ *
+ * 2026-10-14: TWRR / XIRR now strip out new money (deposits, withdrawals,
+ * transfers, plan contributions booked as reinvested income…), computed by
+ * the shared lib/portfolio/performance/returns.ts; the header shows how much
+ * was excluded. A Value & cost / Value / Cost switch picks the lines drawn,
+ * and the Y axis fits only those, so "Value" shows how the balance moved.
  */
 
 import { useEffect, useMemo, useState } from "react";
+import { useTranslations } from "next-intl";
 import {
   LineChart,
   Line,
@@ -26,8 +33,9 @@ import {
 } from "recharts";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
-import { formatCurrency } from "@/lib/currency";
+import { AlertTriangle, Info } from "lucide-react";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { formatCurrency, formatPercent } from "@/lib/currency";
 import { formatCompactNumber } from "@/lib/utils/number";
 import { prepareTimeSeries } from "@/lib/chart-series";
 import {
@@ -38,6 +46,10 @@ import { StackedChartLegend } from "@/components/chart-stack-legend";
 import { StackedAreaTooltip } from "@/components/chart-stack-tooltip";
 
 type Period = "1m" | "3m" | "6m" | "ytd" | "1y" | "all";
+/** Which value lines the (unstacked) chart draws. */
+type Lines = "both" | "value" | "cost";
+// Label + title text live in messages (portfolio.performance.lines.<key>.*).
+const LINE_OPTIONS: Lines[] = ["both", "value", "cost"];
 /** FINLYNQ-172 — stacked grouping mode (was a boolean in FINLYNQ-129). */
 type GroupMode = "off" | "holding" | "account";
 
@@ -72,6 +84,8 @@ interface ApiResponse {
     series: SeriesPoint[];
     twrr: { period: number; annualized: number; hadContributions: boolean };
     mwrr: { irr: number; converged: boolean };
+    /** New money over the period (+ in, − out), excluded from both returns. */
+    netNewMoney?: number;
     gapsFilledDays: number;
   };
 }
@@ -84,7 +98,10 @@ export interface PerformanceChartProps {
 }
 
 export function PerformanceChart({ accountId }: PerformanceChartProps) {
+  const t = useTranslations("portfolio");
   const [period, setPeriod] = useState<Period>("1y");
+  const [lines, setLines] = useState<Lines>("both");
+  const [showHelp, setShowHelp] = useState(false);
   const [data, setData] = useState<ApiResponse["data"] | null>(null);
   const [loading, setLoading] = useState(true);
   // FINLYNQ-129/172 — component-only stacked grouping toggle (resets on reload).
@@ -139,18 +156,38 @@ export function PerformanceChart({ accountId }: PerformanceChartProps) {
       .finally(() => setHoldingsLoading(false));
   }, [groupMode, period, accountId]);
 
-  const fmtPct = (v: number) => `${(v * 100).toFixed(2)}%`;
+  const fmtPct = (v: number) => formatPercent(v * 100, { decimals: 2 });
+  /** The return figures above the chart, each with a one-line explanation (GH #466). */
+  const stats: Array<{ key: string; label: string; value: string; help: string }> = data
+    ? [
+        { key: "twrr", label: t("performance.twrrLabel"), value: fmtPct(data.twrr.period), help: t("performance.twrrHelp") },
+        { key: "twrra", label: t("performance.twrrAnnLabel"), value: fmtPct(data.twrr.annualized), help: t("performance.twrrAnnHelp") },
+        ...(data.mwrr.converged
+          ? [{ key: "mwrr", label: t("performance.mwrrLabel"), value: fmtPct(data.mwrr.irr), help: t("performance.mwrrHelp") }]
+          : []),
+        ...(data.netNewMoney != null && Math.abs(data.netNewMoney) >= 0.5
+          ? [{
+              key: "nnm",
+              label: t("performance.nnmLabel"),
+              value: `${data.netNewMoney > 0 ? "+" : ""}${formatCurrency(data.netNewMoney, data.currency)}`,
+              help: t("performance.nnmHelp"),
+            }]
+          : []),
+      ]
+    : [];
 
   const rawChartData = useMemo(() => data?.series ?? [], [data]);
   const { data: chartData, domain, spansZero } = useMemo(
     () =>
       prepareTimeSeries(rawChartData, {
         dateKey: "date",
-        // contribution is not plotted — exclude from domain computation
-        valueKeys: ["marketValue", "costBasis"],
+        // contribution is not plotted — exclude from domain computation; the
+        // axis fits only the lines shown.
+        valueKeys:
+          lines === "value" ? ["marketValue"] : lines === "cost" ? ["costBasis"] : ["marketValue", "costBasis"],
         maxPoints: 200,
       }),
-    [rawChartData],
+    [rawChartData, lines],
   );
 
   const stackCurrency = holdings?.currency ?? data?.currency ?? "USD";
@@ -166,30 +203,29 @@ export function PerformanceChart({ accountId }: PerformanceChartProps) {
   );
   const stacked = groupMode !== "off";
   const showStacked = stacked && legend.length > 0;
-  const axisGroupLabel = groupMode === "account" ? "account" : "holding";
 
   return (
     <Card>
       <CardHeader>
         <div className="flex items-center justify-between gap-3">
-          <CardTitle>Performance</CardTitle>
+          <CardTitle>{t("performance.title")}</CardTitle>
           <div className="flex flex-wrap items-center gap-1">
             <Button
               size="sm"
               variant={groupMode === "holding" ? "default" : "outline"}
               onClick={() => setGroupMode((m) => (m === "holding" ? "off" : "holding"))}
-              title="Stack per-holding market value (dollar axis)"
+              title={t("performance.byHoldingTitle")}
             >
-              By holding (value)
+              {t("performance.byHolding")}
             </Button>
             {canGroupByAccount && (
               <Button
                 size="sm"
                 variant={groupMode === "account" ? "default" : "outline"}
                 onClick={() => setGroupMode((m) => (m === "account" ? "off" : "account"))}
-                title="Stack per-account market value (dollar axis)"
+                title={t("performance.byAccountTitle")}
               >
-                By account
+                {t("performance.byAccount")}
               </Button>
             )}
             {PERIODS.map((p) => (
@@ -199,7 +235,7 @@ export function PerformanceChart({ accountId }: PerformanceChartProps) {
                 variant={period === p ? "default" : "outline"}
                 onClick={() => setPeriod(p)}
               >
-                {p.toUpperCase()}
+                {t(`performance.period.${p}`)}
               </Button>
             ))}
           </div>
@@ -207,39 +243,86 @@ export function PerformanceChart({ accountId }: PerformanceChartProps) {
       </CardHeader>
       <CardContent>
         {loading ? (
-          <p className="text-sm text-muted-foreground">Loading…</p>
+          <p className="text-sm text-muted-foreground">{t("dividends.loading")}</p>
         ) : !data || chartData.length === 0 ? (
           <p className="text-sm text-muted-foreground">
-            No snapshots yet. The nightly cron starts populating data on first run;
-            for historical fill, run scripts/backfill-portfolio-snapshots.ts.
+            {t("performance.noSnapshots")}
           </p>
         ) : (
           <>
-            <div className="mb-4 flex flex-wrap gap-3">
-              <Badge variant="default" className="px-3 py-1">
-                TWRR (period): {fmtPct(data.twrr.period)}
-              </Badge>
-              <Badge variant="secondary" className="px-3 py-1">
-                TWRR (annualized): {fmtPct(data.twrr.annualized)}
-              </Badge>
-              {data.mwrr.converged && (
-                <Badge variant="secondary" className="px-3 py-1">
-                  MWRR (XIRR): {fmtPct(data.mwrr.irr)}
-                </Badge>
-              )}
+            {/* Return figures (GH #466): plain stats, not pills. They used to be
+                Badges with the first one filled, which read as a selected toggle
+                although nothing was clickable. */}
+            <div className="mb-4 space-y-2">
+              <div className="flex items-start gap-2">
+                <dl className="grid flex-1 grid-cols-2 gap-x-6 gap-y-3 sm:flex sm:flex-wrap sm:gap-x-8">
+                  {stats.map((st) => (
+                    <div key={st.key} className="min-w-0">
+                      <dt className="text-xs text-muted-foreground" title={st.help}>{st.label}</dt>
+                      <dd className="font-mono text-base font-semibold tabular-nums">{st.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+                <button
+                  type="button"
+                  className="mt-0.5 rounded-full p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                  aria-label={t("performance.helpButton")}
+                  title={t("performance.helpButton")}
+                  onClick={() => setShowHelp(true)}
+                >
+                  <Info className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
               {data.gapsFilledDays > 0 && (
-                <Badge variant="destructive" className="px-3 py-1">
-                  Incomplete history: {data.gapsFilledDays} day{data.gapsFilledDays === 1 ? "" : "s"} filled
-                </Badge>
+                <p className="inline-flex items-center gap-1 text-xs text-amber-700 dark:text-amber-400">
+                  <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                  {t("performance.incomplete", { count: data.gapsFilledDays })}
+                </p>
               )}
+              <Dialog open={showHelp} onOpenChange={setShowHelp}>
+                <DialogContent className="sm:max-w-md">
+                  <DialogHeader>
+                    <DialogTitle>{t("performance.helpTitle")}</DialogTitle>
+                  </DialogHeader>
+                  <dl className="space-y-3 text-sm">
+                    {stats.map((st) => (
+                      <div key={st.key}>
+                        <dt className="font-medium">{st.label}</dt>
+                        <dd className="text-muted-foreground">{st.help}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </DialogContent>
+              </Dialog>
             </div>
             {/* Axis-unit label — flips from the TWRR/value line to a per-holding
                 dollar stack in stacked mode (tc-2: "y-axis switches to $"). */}
-            <p className="text-[11px] text-muted-foreground mb-1">
-              {showStacked
-                ? `Market value by ${axisGroupLabel} (${stackCurrency})`
-                : `Market value (${data.currency})`}
-            </p>
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] text-muted-foreground">
+                {showStacked
+                  ? groupMode === "account"
+                    ? t("performance.axisByAccount", { currency: stackCurrency })
+                    : t("performance.axisByHolding", { currency: stackCurrency })
+                  : t(`performance.axis.${lines}`, { currency: data.currency })}
+              </p>
+              {!showStacked && (
+                <div className="flex items-center gap-1" role="group" aria-label={t("performance.linesShown")}>
+                  {LINE_OPTIONS.map((o) => (
+                    <Button
+                      key={o}
+                      size="sm"
+                      variant={lines === o ? "default" : "outline"}
+                      className="h-6 px-2 text-[11px]"
+                      title={t(`performance.lines.${o}.title`)}
+                      aria-pressed={lines === o}
+                      onClick={() => setLines(o)}
+                    >
+                      {t(`performance.lines.${o}.label`)}
+                    </Button>
+                  ))}
+                </div>
+              )}
+            </div>
             <div className="h-72 w-full">
               <ResponsiveContainer width="100%" height="100%">
                 {showStacked ? (
@@ -284,33 +367,37 @@ export function PerformanceChart({ accountId }: PerformanceChartProps) {
                       formatter={(v) => formatCurrency(Number(v), data.currency)}
                     />
                     {spansZero && <ReferenceLine y={0} stroke="#888" />}
-                    <Line
-                      type="monotone"
-                      dataKey="marketValue"
-                      stroke="#06b6d4"
-                      strokeWidth={2}
-                      dot={false}
-                      name="Market value"
-                    />
-                    <Line
-                      type="monotone"
-                      dataKey="costBasis"
-                      stroke="#94a3b8"
-                      strokeWidth={1}
-                      strokeDasharray="3 3"
-                      dot={false}
-                      name="Cost basis"
-                    />
+                    {lines !== "cost" && (
+                      <Line
+                        type="monotone"
+                        dataKey="marketValue"
+                        stroke="#06b6d4"
+                        strokeWidth={2}
+                        dot={false}
+                        name={t("performance.marketValue")}
+                      />
+                    )}
+                    {lines !== "value" && (
+                      <Line
+                        type="monotone"
+                        dataKey="costBasis"
+                        stroke="#94a3b8"
+                        strokeWidth={lines === "cost" ? 2 : 1}
+                        strokeDasharray={lines === "cost" ? undefined : "3 3"}
+                        dot={false}
+                        name={t("performance.costBasis")}
+                      />
+                    )}
                   </LineChart>
                 )}
               </ResponsiveContainer>
             </div>
             {stacked && holdingsLoading && (
-              <p className="text-xs text-muted-foreground mt-2">Loading per-holding values…</p>
+              <p className="text-xs text-muted-foreground mt-2">{t("performance.loadingHoldings")}</p>
             )}
             {stacked && !holdingsLoading && legend.length === 0 && (
               <p className="text-xs text-muted-foreground mt-2">
-                No per-holding values to stack for this range.
+                {t("performance.noHoldings")}
               </p>
             )}
             {showStacked && <StackedChartLegend legend={legend} />}

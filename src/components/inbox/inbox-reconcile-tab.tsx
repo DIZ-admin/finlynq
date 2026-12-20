@@ -23,6 +23,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
+import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { TwoPaneLayout } from "@/components/import/reconcile/two-pane-layout";
 import { BankPane, type BankRow } from "@/components/reconcile/bank-pane";
@@ -42,6 +43,7 @@ import {
   type DialogCategory,
   type DialogHolding,
 } from "@/components/transactions/transaction-dialog";
+import { bankRowDialogState, linkSavedToBankRow } from "./bank-row-dialog";
 import {
   BalanceSummaryCard,
   type BalanceSummary,
@@ -50,6 +52,9 @@ import { RecentUploadsPanel } from "@/components/reconcile/recent-uploads-panel"
 import { ConfirmDeleteBankRow } from "@/components/reconcile/confirm-delete-bank-row";
 import { BulkLinkActionBar } from "@/components/reconcile/bulk-link-action-bar";
 import { safeAccountName } from "@/lib/safe-name";
+import { bankRowCreateHref, stashBankRowPrefill } from "@/lib/reconcile/bank-row-prefill";
+import { orderBankRows, reconcilePayee } from "@/lib/reconcile/pane-rows";
+import { fetchEditableTransaction, loadEditTarget } from "@/lib/transactions/edit-target";
 
 interface Account {
   id: number;
@@ -60,7 +65,10 @@ interface Account {
   isInvestment?: boolean;
 }
 
-const LOOKBACK_OPTIONS: Array<{ label: string; value: number | null }> = [
+const LOOKBACK_OPTIONS: Array<{
+  label: "30d" | "60d" | "90d" | "6mo" | "All";
+  value: number | null;
+}> = [
   { label: "30d", value: 30 },
   { label: "60d", value: 60 },
   { label: "90d", value: 90 },
@@ -106,6 +114,8 @@ interface TxSnapshot {
   categoryType: string | null;
   importHash: string | null;
   accountId: number;
+  /** The account on the other side, when this is one leg of a transfer. */
+  transferAccountName?: string | null;
   linkId: string | null;
   tradeLinkId: string | null;
   swapLinkId: string | null;
@@ -197,10 +207,13 @@ export function InboxReconcileTab({
   const [dialogOpen, setDialogOpen] = useState(false);
   const [dialogInitial, setDialogInitial] =
     useState<TransactionDialogInitialState | null>(null);
-  const [materializeBankId, setMaterializeBankId] = useState<string | null>(
-    null,
-  );
+  const [materializeBank, setMaterializeBank] = useState<
+    { id: string; accountId: number } | null
+  >(null);
+  const [editingTxId, setEditingTxId] = useState<number | null>(null);
+  const [editAccounts, setEditAccounts] = useState<Account[] | null>(null);
   const router = useRouter();
+  const t = useTranslations("import.reconcileTab");
 
   // FINLYNQ-207 — whether the currently-reconciled account is an investment
   // account. Drives the gated Ticker / Security / Qty columns in the BankPane.
@@ -358,7 +371,7 @@ export function InboxReconcileTab({
         setCategories(
           rows.map((r) => ({
             id: r.id,
-            name: r.name?.trim() ? r.name : `Category #${r.id}`,
+            name: r.name?.trim() ? r.name : t("categoryFallback", { id: r.id }),
             type: r.type,
             group: r.group ?? "",
           })),
@@ -370,7 +383,7 @@ export function InboxReconcileTab({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     let cancelled = false;
@@ -402,7 +415,7 @@ export function InboxReconcileTab({
       }
       const body = await res.json();
       if (!body.success) {
-        throw new Error(body.error ?? "Unknown error");
+        throw new Error(body.error ?? t("unknownError"));
       }
       const next = body.data as ReconcileData;
       setData(next);
@@ -414,7 +427,7 @@ export function InboxReconcileTab({
     } finally {
       setDataLoading(false);
     }
-  }, [accountId, dateFrom, dateTo, onReconcileDataChange]);
+  }, [accountId, dateFrom, dateTo, onReconcileDataChange, t]);
 
   useEffect(() => {
     void refresh();
@@ -471,14 +484,19 @@ export function InboxReconcileTab({
       }
     }
 
-    const bankIds = Object.keys(data.bankTransactions);
-    bankIds.sort((a, b) => {
-      const da = data.bankTransactions[a].date;
-      const db = data.bankTransactions[b].date;
+    const txIds = Object.keys(data.transactions).map((s) => parseInt(s, 10));
+    txIds.sort((a, b) => {
+      const da = data.transactions[a].date;
+      const db = data.transactions[b].date;
       return db.localeCompare(da);
     });
-    const bankRows: BankRow[] = bankIds.map((id) => {
-      const b = data.bankTransactions[id];
+    const orderedBank = orderBankRows(
+      Object.values(data.bankTransactions),
+      txIds,
+      (id) => (linkByBank.get(id) ?? suggestionByBank.get(id))?.transactionId,
+    );
+    const bankRows: BankRow[] = orderedBank.map((b) => {
+      const id = b.id;
       const link = linkByBank.get(id);
       const sug = suggestionByBank.get(id);
       let status: ReconcileBadgeVariant;
@@ -514,14 +532,9 @@ export function InboxReconcileTab({
       };
     });
 
-    const txIds = Object.keys(data.transactions).map((s) => parseInt(s, 10));
-    txIds.sort((a, b) => {
-      const da = data.transactions[a].date;
-      const db = data.transactions[b].date;
-      return db.localeCompare(da);
-    });
     const txRows: TxRow[] = txIds.map((id) => {
       const t = data.transactions[id];
+      const payee = reconcilePayee(t);
       const link = linkByTx.get(id);
       const sug = suggestionByTx.get(id);
       let status: ReconcileBadgeVariant;
@@ -546,10 +559,6 @@ export function InboxReconcileTab({
             reason: sug.reason,
             daysOff: sug.daysOff,
             amountDeltaAbs: sug.amountDeltaAbs,
-            txDate: t.date,
-            txAmount: t.amount,
-            txCurrency: t.currency,
-            txPayee: t.payee,
             bankDate: bank.date,
             bankAmount: bank.amount,
             bankCurrency: bank.currency,
@@ -562,7 +571,7 @@ export function InboxReconcileTab({
         date: t.date,
         amount: t.amount,
         currency: t.currency,
-        payee: t.payee,
+        payee,
         category: t.categoryName,
         status,
         linkedBankTransactionId: link?.bankTransactionId ?? null,
@@ -798,6 +807,43 @@ export function InboxReconcileTab({
     }
   }, [selectedTxIds, selectedBankIds, clearSelection, refresh]);
 
+  // Edit a transaction in place: the same dialog the Transactions page opens.
+  // The page's account list leaves archived accounts out; a transaction or the
+  // other side of a transfer can sit on one, so the full list is loaded once.
+  const onEditTransaction = useCallback(
+    async (txId: number) => {
+      setEditingTxId(txId);
+      setError(null);
+      try {
+        const [tx, allAccounts] = await Promise.all([
+          fetchEditableTransaction(txId),
+          editAccounts ??
+            fetch("/api/accounts?includeArchived=1").then((r) =>
+              r.ok ? (r.json() as Promise<Account[]>) : null,
+            ),
+        ]);
+        if (!tx) throw new Error(t("txGone"));
+        if (allAccounts) setEditAccounts(allAccounts);
+        // GH #512 — the portfolio form comes back to this tab.
+        const target = await loadEditTarget(tx, {
+          returnTo: `${window.location.pathname}${window.location.search}`,
+        });
+        if (target.kind === "page") {
+          router.push(target.href);
+          return;
+        }
+        setMaterializeBank(null);
+        setDialogInitial(target.state);
+        setDialogOpen(true);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setEditingTxId(null);
+      }
+    },
+    [editAccounts, router, t],
+  );
+
   const onMaterialize = useCallback(
     async (bankId: string) => {
       if (!data) return;
@@ -827,56 +873,44 @@ export function InboxReconcileTab({
           });
           return;
         }
-        router.push(
-          `/portfolio/new?fromBankTransactionId=${encodeURIComponent(snap.id)}`,
-        );
+        // GH #488: the form opens with this row's account, date, amount and
+        // payee, and links what it saves back to the row.
+        stashBankRowPrefill({
+          bankId: snap.id,
+          accountId: snap.accountId,
+          date: snap.date,
+          amount: snap.amount,
+          currency: snap.currency,
+          payee: snap.payee,
+        });
+        router.push(bankRowCreateHref(snap.id, snap.accountId));
         return;
       }
-      // Issue A + B (2026-06-04): always seed the Transfer tab too (so
-      // switching tabs keeps the bank row's date/amount/source account), and
-      // — when a rule's `create_transfer` action names a destination — open
-      // the dialog directly in Transfer mode with the destination pre-filled.
-      // Investment destinations need a holding/qty a rule can't supply, so we
-      // fall back to Transaction mode (the Transfer tab is still seeded).
+      // Issue A + B (2026-06-04): the Transfer tab is always seeded too (see
+      // bankRowDialogState), and when a rule's `create_transfer` action names
+      // a destination the dialog opens directly in Transfer mode with it
+      // pre-filled.
       const transferDestId = snap.suggestedTransferAccountId;
       const destAcct =
         transferDestId != null
           ? accounts.find((a) => a.id === transferDestId)
           : undefined;
-      // Only auto-route to Transfer mode for an OUTFLOW row (amount < 0): the
-      // transfer's "From" leg lands on this bank account and `onSaved` links
-      // the bank row to that debit leg — correct only when money is leaving
-      // here (the "e-Tfr to …" case). Inflow rows would need the credit leg,
-      // which onSaved doesn't expose, so we leave them in Transaction mode
-      // (the Transfer tab is still seeded for manual use). Investment dests
-      // need a holding/qty a rule can't supply, so they fall back too.
+      // Only auto-route to Transfer mode for an OUTFLOW row (amount < 0),
+      // matching the server-side transfer materializer and mobile, which
+      // apply a `create_transfer` rule to money leaving the account only.
+      // Investment dests need a holding/qty a rule can't supply, so they fall
+      // back to Transaction mode too (the Transfer tab is still seeded).
       const autoTransfer =
         !!destAcct &&
         destAcct.isInvestment !== true &&
         destAcct.id !== snap.accountId &&
         snap.amount < 0;
-      setDialogInitial({
-        kind: "transaction-prefill",
-        values: {
-          accountId: String(snap.accountId),
-          categoryId:
-            snap.suggestedCategoryId != null
-              ? String(snap.suggestedCategoryId)
-              : "",
-          date: snap.date,
-          currency: snap.currency,
-          amount: String(snap.amount),
-          payee: snap.payee ?? "",
-        },
-        transferSeed: {
-          fromAccountId: String(snap.accountId),
-          toAccountId: autoTransfer ? String(destAcct.id) : undefined,
-          date: snap.date,
-          amount: String(Math.abs(snap.amount)),
-          note: snap.payee ?? "",
-        },
-      });
-      setMaterializeBankId(snap.id);
+      setDialogInitial(
+        bankRowDialogState(snap, {
+          transferAccountId: autoTransfer ? destAcct.id : undefined,
+        }),
+      );
+      setMaterializeBank({ id: snap.id, accountId: snap.accountId });
       setDialogOpen(true);
     },
     [data, accounts, router, refresh],
@@ -897,19 +931,20 @@ export function InboxReconcileTab({
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok || !body.success) {
-        setError(body.error ?? `Failed to record op (HTTP ${res.status})`);
+        setError(body.error ?? t("recordOpFailed", { status: res.status }));
         return;
       }
       const per = body.data?.perRow?.[0];
       if (per?.matched && per.transactionId) {
-        setRuleNotice(`Recorded ${opPreview.preview.op} from rule.`);
+        setRuleNotice(t("recordedFromRule", { op: opPreview.preview.op }));
         setOpPreview(null);
         await refresh();
       } else {
         setError(
-          `Rule matched but did not record a transaction${
-            per?.skipReason ? ` (${per.skipReason})` : ""
-          }.`,
+          t("ruleNoRecord", {
+            reason: per?.skipReason ? ` (${per.skipReason})` : "",
+            message: per?.skipMessage ? ` ${per.skipMessage}` : "",
+          }),
         );
       }
     } catch (e) {
@@ -917,7 +952,7 @@ export function InboxReconcileTab({
     } finally {
       setRecordingOp(false);
     }
-  }, [opPreview, refresh]);
+  }, [opPreview, refresh, t]);
 
 
   return (
@@ -925,10 +960,10 @@ export function InboxReconcileTab({
       <div
         className="flex items-center gap-2 text-xs flex-wrap"
         role="group"
-        aria-label="Date window"
+        aria-label={t("dateWindow")}
       >
         <label className="text-muted-foreground" htmlFor="inbox-date-from">
-          From
+          {t("from")}
         </label>
         <input
           id="inbox-date-from"
@@ -941,9 +976,9 @@ export function InboxReconcileTab({
           }}
           className="h-7 px-2 text-xs border border-input rounded-md bg-background"
         />
-        <span className="text-muted-foreground">→</span>
+        <span className="text-muted-foreground inline-block rtl-mirror">→</span>
         <label className="text-muted-foreground" htmlFor="inbox-date-to">
-          To
+          {t("to")}
         </label>
         <input
           id="inbox-date-to"
@@ -957,9 +992,9 @@ export function InboxReconcileTab({
           className="h-7 px-2 text-xs border border-input rounded-md bg-background"
         />
         <div
-          className="flex items-center gap-1 ml-2"
+          className="flex items-center gap-1 ms-2"
           role="group"
-          aria-label="Quick presets"
+          aria-label={t("quickPresets")}
         >
           {LOOKBACK_OPTIONS.map((opt) => {
             let active = false;
@@ -985,7 +1020,7 @@ export function InboxReconcileTab({
                 }}
                 className="h-7 px-2 text-xs"
               >
-                {opt.label}
+                {t(`lookback.${opt.label}`)}
               </Button>
             );
           })}
@@ -1011,7 +1046,7 @@ export function InboxReconcileTab({
 
       <TwoPaneLayout
         rightWide={isInvestmentAccount}
-        leftLabel="Transactions"
+        leftLabel={t("transactions")}
         left={
           <TransactionsPane
             rows={txRows}
@@ -1019,6 +1054,8 @@ export function InboxReconcileTab({
             onAccept={onAccept}
             onReject={onReject}
             onRowClick={onTxRowClick}
+            onEdit={(id) => void onEditTransaction(id)}
+            editingTxId={editingTxId}
             highlightedTxIds={highlightedTxIds}
             busySuggestionKey={busySuggestionKey}
             selectedTxIds={selectedTxIds}
@@ -1026,7 +1063,7 @@ export function InboxReconcileTab({
             onToggleSelectAll={onToggleAllTx}
           />
         }
-        rightLabel="Bank ledger"
+        rightLabel={t("bankLedger")}
         right={
           <BankPane
             rows={bankRows}
@@ -1053,13 +1090,13 @@ export function InboxReconcileTab({
       />
 
       <div className="flex items-center gap-4 text-xs text-muted-foreground border-t pt-3">
-        <span>{counts.linked} linked</span>
+        <span>{t("countLinked", { count: counts.linked })}</span>
         <span>·</span>
-        <span>{counts.suggested} suggested</span>
+        <span>{t("countSuggested", { count: counts.suggested })}</span>
         <span>·</span>
-        <span>{counts.bankOnly} bank-only</span>
+        <span>{t("countBankOnly", { count: counts.bankOnly })}</span>
         <span>·</span>
-        <span>{counts.txOnly} tx-only</span>
+        <span>{t("countTxOnly", { count: counts.txOnly })}</span>
       </div>
 
       {deleteConfirm && (
@@ -1106,36 +1143,33 @@ export function InboxReconcileTab({
           setDialogOpen(o);
           if (!o) {
             setDialogInitial(null);
-            setMaterializeBankId(null);
+            setMaterializeBank(null);
           }
         }}
-        accounts={accounts.map((a) => ({
+        accounts={(editAccounts ?? accounts).map((a) => ({
           id: a.id,
           name: safeAccountName(a),
           currency: a.currency,
           isInvestment: a.isInvestment,
+          archived: a.archived,
         }))}
         categories={categories}
         holdings={holdings}
         initialState={dialogInitial}
-        onSaved={async (txId) => {
-          if (materializeBankId) {
-            try {
-              await fetch("/api/reconcile/links", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  transactionId: txId,
-                  bankTransactionId: materializeBankId,
-                  linkType: "primary",
-                }),
-              });
-            } catch (e) {
-              setError(e instanceof Error ? e.message : String(e));
-            }
-            setMaterializeBankId(null);
-          }
+        // The dialog reads its opening state only when it opens, so close it
+        // before moving to another leg of the same group.
+        onLinkedSiblingClick={(s) => {
+          setDialogOpen(false);
+          void onEditTransaction(s.id);
+        }}
+        onSaved={async (txId, ctx) => {
+          const linkError = materializeBank
+            ? await linkSavedToBankRow(materializeBank, txId, ctx)
+            : null;
+          setMaterializeBank(null);
+          // refresh() clears the error, so report a failed link after it.
           await refresh();
+          if (linkError) setError(linkError);
         }}
       />
     </div>

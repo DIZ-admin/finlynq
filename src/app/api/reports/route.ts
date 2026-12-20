@@ -1,4 +1,5 @@
 ﻿import { NextRequest, NextResponse } from "next/server";
+import { liabilityOwed } from "@/lib/reports/liability-owed";
 import { db, schema } from "@/db";
 import { sql, eq, and, gte, lte, inArray } from "drizzle-orm";
 import { requireAuth } from "@/lib/auth/require-auth";
@@ -7,6 +8,7 @@ import { getRateMap, convertWithRateMap, getDisplayCurrency } from "@/lib/fx-ser
 import { selfHealReportingAmounts } from "@/lib/fx/reporting-amount";
 import { todayISO } from "@/lib/utils/date";
 import { parseAccountIdsParam, ACCOUNT_IDS_PARAM } from "@/lib/reports/account-filter";
+import { isReportDate, ALL_TIME_START } from "@/lib/reports/period";
 import { round2 } from "@/lib/utils/number";
 import {
   computeAllAccountsUnrealizedPnL,
@@ -23,6 +25,14 @@ export async function GET(request: NextRequest) {
   const type = params.get("type") ?? "income-statement";
   const startDate = params.get("startDate") ?? `${new Date().getFullYear()}-01-01`;
   const endDate = params.get("endDate") ?? todayISO();
+  // The income statement values every holding at both dates, so a half-typed
+  // date (0002-01-01) used to price the whole portfolio at year 2.
+  if (!isReportDate(startDate) || !isReportDate(endDate)) {
+    return NextResponse.json(
+      { error: `startDate and endDate must be real dates (YYYY-MM-DD) on or after ${ALL_TIME_START}` },
+      { status: 400 },
+    );
+  }
   const isBusiness = params.get("business") === "true";
   const displayCurrency = await getDisplayCurrency(userId, params.get("currency"));
   // Reports-page account scoping. `null` = every account (see account-filter.ts).
@@ -55,12 +65,12 @@ export async function GET(request: NextRequest) {
 
   if (type === "income-statement") {
     const conditions = [
-      eq(schema.transactions.userId, userId),
-      gte(schema.transactions.date, startDate),
-      lte(schema.transactions.date, endDate),
+      eq(schema.transactionCategoryFlows.userId, userId),
+      gte(schema.transactionCategoryFlows.date, startDate),
+      lte(schema.transactionCategoryFlows.date, endDate),
     ];
-    if (isBusiness) conditions.push(eq(schema.transactions.isBusiness, 1));
-    if (accountIds) conditions.push(inArray(schema.transactions.accountId, accountIds));
+    if (isBusiness) conditions.push(eq(schema.transactionCategoryFlows.isBusiness, 1));
+    if (accountIds) conditions.push(inArray(schema.transactionCategoryFlows.accountId, accountIds));
 
     // Stream D Phase 4 â€” plaintext name dropped. Group on stable id +
     // category metadata; decrypt name_ct in-memory after aggregation.
@@ -70,16 +80,16 @@ export async function GET(request: NextRequest) {
         categoryType: schema.categories.type,
         categoryGroup: schema.categories.group,
         categoryNameCt: schema.categories.nameCt,
-        currency: schema.transactions.currency,
-        reportingCurrency: schema.transactions.reportingCurrency,
-        total: sql<number>`SUM(${schema.transactions.amount})`,
-        totalReporting: sql<number | null>`SUM(${schema.transactions.reportingAmount})`,
+        currency: schema.transactionCategoryFlows.currency,
+        reportingCurrency: schema.transactionCategoryFlows.reportingCurrency,
+        total: sql<number>`SUM(${schema.transactionCategoryFlows.amount})`,
+        totalReporting: sql<number | null>`SUM(${schema.transactionCategoryFlows.reportingAmount})`,
         count: sql<number>`COUNT(*)`,
       })
-      .from(schema.transactions)
-      .leftJoin(schema.categories, eq(schema.transactions.categoryId, schema.categories.id))
+      .from(schema.transactionCategoryFlows)
+      .leftJoin(schema.categories, eq(schema.transactionCategoryFlows.categoryId, schema.categories.id))
       .where(and(...conditions))
-      .groupBy(schema.categories.id, schema.categories.type, schema.categories.group, schema.categories.nameCt, schema.transactions.currency, schema.transactions.reportingCurrency)
+      .groupBy(schema.categories.id, schema.categories.type, schema.categories.group, schema.categories.nameCt, schema.transactionCategoryFlows.currency, schema.transactionCategoryFlows.reportingCurrency)
       .orderBy(schema.categories.type, schema.categories.group)
       .all();
 
@@ -118,7 +128,8 @@ export async function GET(request: NextRequest) {
     const income = aggregated.filter((r) => r.categoryType === "I");
     const expenses = aggregated.filter((r) => r.categoryType === "E");
     const totalIncome = income.reduce((s, r) => s + r.total, 0);
-    const totalExpenses = expenses.reduce((s, r) => s + Math.abs(r.total), 0);
+    // Spending = -(signed sum): refunds reduce it, never Math.abs (2026-12-05).
+    const totalExpenses = expenses.reduce((s, r) => s - r.total, 0);
 
     // Unrealized P&L for the same period â€” decomposed into valuation
     // (asset price moves) and FX (account currency vs display currency).
@@ -137,7 +148,7 @@ export async function GET(request: NextRequest) {
       displayCurrency,
       period: { startDate, endDate },
       income: income.map((r) => ({ ...r, total: round2(r.total) })),
-      expenses: expenses.map((r) => ({ ...r, total: round2(Math.abs(r.total)) })),
+      expenses: expenses.map((r) => ({ ...r, total: round2(-r.total) })),
       totalIncome: round2(totalIncome),
       totalExpenses: round2(totalExpenses),
       netSavings: round2(totalIncome - totalExpenses),
@@ -226,7 +237,9 @@ export async function GET(request: NextRequest) {
     const assets = converted.filter((b) => b.accountType === "A");
     const liabilities = converted.filter((b) => b.accountType === "L");
     const totalAssets = assets.reduce((s, b) => s + b.convertedBalance, 0);
-    const totalLiabilities = liabilities.reduce((s, b) => s + Math.abs(b.convertedBalance), 0);
+    // GH #433: owed is positive, a liability in credit (an overpaid card) is
+    // negative and reduces the total. Math.abs counted the credit as debt.
+    const totalLiabilities = liabilities.reduce((s, b) => s + liabilityOwed(b.convertedBalance), 0);
 
     return NextResponse.json({
       type: "balance-sheet",
@@ -239,8 +252,8 @@ export async function GET(request: NextRequest) {
       })),
       liabilities: liabilities.map((b) => ({
         ...b,
-        balance: Math.round(Math.abs(b.balance) * 100) / 100,
-        convertedBalance: Math.round(Math.abs(b.convertedBalance) * 100) / 100,
+        balance: Math.round(liabilityOwed(b.balance) * 100) / 100,
+        convertedBalance: Math.round(liabilityOwed(b.convertedBalance) * 100) / 100,
       })),
       totalAssets: Math.round(totalAssets * 100) / 100,
       totalLiabilities: Math.round(totalLiabilities * 100) / 100,
@@ -255,23 +268,23 @@ export async function GET(request: NextRequest) {
         categoryId: schema.categories.id,
         categoryGroup: schema.categories.group,
         categoryNameCt: schema.categories.nameCt,
-        currency: schema.transactions.currency,
-        reportingCurrency: schema.transactions.reportingCurrency,
-        total: sql<number>`SUM(${schema.transactions.amount})`,
-        totalReporting: sql<number | null>`SUM(${schema.transactions.reportingAmount})`,
+        currency: schema.transactionCategoryFlows.currency,
+        reportingCurrency: schema.transactionCategoryFlows.reportingCurrency,
+        total: sql<number>`SUM(${schema.transactionCategoryFlows.amount})`,
+        totalReporting: sql<number | null>`SUM(${schema.transactionCategoryFlows.reportingAmount})`,
       })
-      .from(schema.transactions)
-      .leftJoin(schema.categories, eq(schema.transactions.categoryId, schema.categories.id))
+      .from(schema.transactionCategoryFlows)
+      .leftJoin(schema.categories, eq(schema.transactionCategoryFlows.categoryId, schema.categories.id))
       .where(
         and(
-          eq(schema.transactions.userId, userId),
-          gte(schema.transactions.date, startDate),
-          lte(schema.transactions.date, endDate),
+          eq(schema.transactionCategoryFlows.userId, userId),
+          gte(schema.transactionCategoryFlows.date, startDate),
+          lte(schema.transactionCategoryFlows.date, endDate),
           sql`${schema.categories.type} IN ('I', 'E')`,
-          ...(accountIds ? [inArray(schema.transactions.accountId, accountIds)] : []),
+          ...(accountIds ? [inArray(schema.transactionCategoryFlows.accountId, accountIds)] : []),
         )
       )
-      .groupBy(schema.categories.id, schema.categories.group, schema.categories.nameCt, schema.transactions.currency, schema.transactions.reportingCurrency)
+      .groupBy(schema.categories.id, schema.categories.group, schema.categories.nameCt, schema.transactionCategoryFlows.currency, schema.transactionCategoryFlows.reportingCurrency)
       .all();
 
     // Aggregate across currencies per category â€” keyed on categoryId.

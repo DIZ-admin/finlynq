@@ -1,10 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getTransactions, getTransactionCount, createTransaction, updateTransaction, getAccountById, type TxSortFilter } from "@/lib/queries";
+import { parseCategoryFilter } from "@/lib/transactions/category-filter";
 import { requireAuth } from "@/lib/auth/require-auth";
 import { requireEncryption } from "@/lib/auth/require-encryption";
-import { encryptTxWrite, decryptTxRows, filterDecryptedBySearch, nameLookup, decryptName } from "@/lib/crypto/encrypted-columns";
-import { decryptField } from "@/lib/crypto/envelope";
+import { encryptTxWrite, decryptTxRows, nameLookup, decryptName } from "@/lib/crypto/encrypted-columns";
+import { findMatchingTransactionIds, getTransactionsByIds } from "@/lib/transactions/search-scan";
+import { holdingDisplayName } from "@/lib/transactions/search-match";
+import { loadDayTotals } from "@/lib/transactions/day-totals";
 import { invalidateUser as invalidateUserTxCache } from "@/lib/mcp/user-tx-cache";
+import { rememberPayee, rememberPayeeIfChanged } from "@/lib/payees/store";
 import { buildHoldingResolver } from "@/lib/external-import/portfolio-holding-resolver";
 import { convertToAccountCurrency } from "@/lib/currency-conversion";
 import { todayISO } from "@/lib/utils/date";
@@ -24,6 +28,7 @@ import { and, eq, ne, or } from "drizzle-orm";
 import { markSnapshotsDirty } from "@/lib/portfolio/snapshots/dirty";
 import { markCashSnapshotsDirty } from "@/lib/portfolio/snapshots/cash-dirty";
 import { z } from "zod";
+import { isoDateSchema } from "@/lib/schemas/iso-date";
 import { validateBody, safeErrorMessage, logApiError } from "@/lib/validate";
 import { isSortableColumnId } from "@/lib/transactions/columns";
 import { deleteTransactionsCascade } from "@/lib/transactions/delete-cascade";
@@ -31,9 +36,10 @@ import { isTransactionSource, type TransactionSource } from "@/lib/tx-source";
 import { verifyOwnership, OwnershipError } from "@/lib/verify-ownership";
 import { securitiesReadEnabledForUser } from "@/lib/securities/flag";
 import { transferLegChanges } from "@/lib/transactions/transfer-leg-guard";
+import { getReviewState, markTransactionsReviewed } from "@/lib/transactions/review-store";
 
 const postSchema = z.object({
-  date: z.string(),
+  date: isoDateSchema,
   amount: z.number().optional(),       // account-currency amount; computed by server when entered* is provided
   accountId: z.number().int().positive({ message: "Please pick an account" }),
   // Reject 0 (the UI's "no selection" sentinel) up front — letting it through
@@ -62,7 +68,7 @@ const postSchema = z.object({
 
 const putSchema = z.object({
   id: z.number(),
-  date: z.string().optional(),
+  date: isoDateSchema.optional(),
   amount: z.number().optional(),
   accountId: z.number().int().positive({ message: "Please pick an account" }).optional(),
   categoryId: z.number().int().positive({ message: "Please pick a category" }).optional(),
@@ -192,10 +198,9 @@ export async function GET(request: NextRequest) {
   const filterPortfolioTicker = params.get("filter_portfolioTicker") ?? undefined;
   const filterTags = params.get("filter_tags") ?? undefined;
   // NOTE: `filterPortfolioTicker` is deliberately NOT in this set. Unlike the
-  // other encrypted-substring filters (which scan decrypted text post-fetch),
-  // the ticker filter is resolved to a holding-id set below and pushed into SQL,
-  // so it must NOT trigger the capped 1000-row post-decrypt window — that cap
-  // hid XAU/metal rows older than the 1000 most-recent across "All accounts".
+  // other encrypted-substring filters (matched on decrypted text by
+  // transactions/search-scan.ts), the ticker filter is resolved to a
+  // holding-id set below and pushed into SQL, which needs no decrypt scan.
   const hasEncryptedSubstringFilter = !!(
     filterPayee || filterNote || filterAccountName || filterAccountAlias ||
     filterPortfolio || filterTags
@@ -268,8 +273,16 @@ export async function GET(request: NextRequest) {
     }
   }
 
+  // GH #454 — category filters accept `none` ("(Blank)": no category).
+  const topCategory = parseCategoryFilter(params.get("categoryId"));
+  const columnCategories = parseCategoryFilter(params.get("categoryIds"));
+  // GH #441 — "is not": the same list format, hidden instead of shown.
+  const excludedCategories = parseCategoryFilter(params.get("excludeCategoryIds"));
+
   // FK filter is SQL-side, so it's NOT a postDecryptFilter — paginate normally.
   const postDecryptFilter = search || tag || hasEncryptedSubstringFilter;
+  const limit = params.get("limit") ? parseInt(params.get("limit")!) : 100;
+  const offset = params.get("offset") ? parseInt(params.get("offset")!) : 0;
   const filters: TxSortFilter = {
     id: idFilter,
     startDate: params.get("startDate") ?? undefined,
@@ -279,11 +292,15 @@ export async function GET(request: NextRequest) {
     updatedAtFrom: params.get("updatedAtFrom") ?? undefined,
     updatedAtTo: params.get("updatedAtTo") ?? undefined,
     accountId: params.get("accountId") ? parseInt(params.get("accountId")!) : undefined,
-    categoryId: params.get("categoryId") ? parseInt(params.get("categoryId")!) : undefined,
+    categoryId: topCategory && topCategory.ids.length > 0 ? topCategory.ids[0] : undefined,
+    categoryNone: topCategory?.includeNone ?? false,
     portfolioHoldingId: Number.isFinite(portfolioHoldingId) ? portfolioHoldingId : undefined,
     portfolioHoldingIds,
     accountIds: parseIdList("accountIds"),
-    categoryIds: parseIdList("categoryIds"),
+    categoryIds: columnCategories?.ids,
+    categoryIdsIncludeNone: columnCategories?.includeNone ?? false,
+    excludeCategoryIds: excludedCategories?.ids,
+    excludeCategoryNone: excludedCategories?.includeNone ?? false,
     amountMin: parseNum("amountMin"),
     amountMax: parseNum("amountMax"),
     amountEq: parseNum("amountEq"),
@@ -291,17 +308,51 @@ export async function GET(request: NextRequest) {
     quantityMax: parseNum("quantityMax"),
     quantityEq: parseNum("quantityEq"),
     sources: parseSourcesList(),
+    // GH #474 — the New review list (`review=new`).
+    reviewNew: params.get("review") === "new" ? await getReviewState(userId) : undefined,
     sortColumnId,
     sortDirection,
-    // Search is applied after decryption, so don't push it into the SQL filter.
-    // Pull a wider page when any post-decrypt filter is set so the in-memory
-    // pass doesn't paginate an empty window. The client still honors the
-    // original limit.
-    limit: postDecryptFilter ? 1000 : (params.get("limit") ? parseInt(params.get("limit")!) : 100),
-    offset: postDecryptFilter ? 0 : (params.get("offset") ? parseInt(params.get("offset")!) : 0),
+    limit,
+    offset,
   };
 
-  const rawRows = await getTransactions(userId, filters);
+  // Securities master read-flip — when on, the displayed holding identity comes
+  // from the centralized `securities` row (single source of truth), so a renamed
+  // security (e.g. a cash sleeve "Cash USD") shows here, not the stale position
+  // name. Off / unlinked → the holding's own name (legacy behavior).
+  const securitiesRead = await securitiesReadEnabledForUser(userId);
+
+  // Search, tag and the encrypted-column substring filters match DECRYPTED
+  // text, so SQL can't apply them. Match them across EVERY row the SQL filters
+  // allow, then fetch full rows for the requested page only. They used to run
+  // over the newest 1000 rows, so older transactions never matched and the
+  // total only counted that window (in-app feedback #28, 2026-10-29).
+  let rawRows: Awaited<ReturnType<typeof getTransactions>>;
+  let total: number;
+  let matchedIds: number[] | null = null;
+  if (postDecryptFilter) {
+    matchedIds = await findMatchingTransactionIds(
+      userId,
+      dek,
+      filters,
+      {
+        search,
+        tag,
+        payee: filterPayee,
+        note: filterNote,
+        accountName: filterAccountName,
+        accountAlias: filterAccountAlias,
+        portfolio: filterPortfolio,
+        tags: filterTags,
+      },
+      { securitiesRead },
+    );
+    total = matchedIds.length;
+    rawRows = await getTransactionsByIds(userId, filters, matchedIds.slice(offset, offset + limit));
+  } else {
+    rawRows = await getTransactions(userId, filters);
+    total = await getTransactionCount(userId, filters);
+  }
   let decrypted = decryptTxRows(dek, rawRows as Array<Parameters<typeof decryptTxRows>[1][number]>);
 
   // Resolve every Stream-D-encrypted display name and strip the *_ct
@@ -309,11 +360,6 @@ export async function GET(request: NextRequest) {
   // rows + DEK-mismatch users) via decryptName's ladder. Without the
   // category + account decrypts, the /transactions page and the Reports
   // tabs render empty cells for every Phase-3-NULL'd user.
-  // Securities master read-flip — when on, the displayed holding identity comes
-  // from the centralized `securities` row (single source of truth), so a renamed
-  // security (e.g. a cash sleeve "Cash USD") shows here, not the stale position
-  // name. Off / unlinked → the holding's own name (legacy behavior).
-  const securitiesRead = await securitiesReadEnabledForUser(userId);
   decrypted = decrypted.map((r) => {
     const row = r as typeof r & {
       accountName?: string | null;
@@ -334,25 +380,13 @@ export async function GET(request: NextRequest) {
     row.accountAlias = decryptName(row.accountAliasCt, dek, row.accountAlias);
     row.categoryName = decryptName(row.categoryNameCt, dek, row.categoryName);
     // Holding name — prefer the security's name when the read-flip is on.
-    let resolvedHolding: string | null = null;
-    if (securitiesRead && row.securityNameCt && dek) {
-      try {
-        resolvedHolding = decryptField(dek, row.securityNameCt);
-      } catch {
-        resolvedHolding = null;
-      }
-    }
-    if (!resolvedHolding) {
-      resolvedHolding = row.portfolioHoldingName ?? null;
-      if (!resolvedHolding && row.portfolioHoldingNameCt && dek) {
-        try {
-          resolvedHolding = decryptField(dek, row.portfolioHoldingNameCt);
-        } catch {
-          resolvedHolding = null;
-        }
-      }
-    }
-    row.portfolioHolding = resolvedHolding;
+    row.portfolioHolding = holdingDisplayName(
+      row.securityNameCt,
+      row.portfolioHoldingNameCt,
+      dek,
+      securitiesRead,
+      row.portfolioHoldingName ?? null,
+    );
     // Symbol — same preference. The security's symbol equals the holding's for
     // tickered rows; null for cash → falls back to the holding's.
     let resolvedSymbol: string | null = null;
@@ -374,62 +408,13 @@ export async function GET(request: NextRequest) {
     return row;
   });
 
-  if (search) {
-    decrypted = filterDecryptedBySearch(decrypted, search);
-  }
-
-  if (tag) {
-    decrypted = decrypted.filter((r) => {
-      if (!r.tags) return false;
-      return r.tags.split(",").map((t) => t.trim()).includes(tag);
-    });
-  }
-
-  // Issue #59 — per-column substring filters on encrypted fields.
-  // Case-insensitive substring match against the post-decrypt value.
-  // Each filter narrows independently (AND across columns).
-  const matchSubstring = (value: string | null | undefined, needle: string) => {
-    if (!value) return false;
-    return value.toLowerCase().includes(needle.toLowerCase());
-  };
-  if (filterPayee) {
-    decrypted = decrypted.filter((r) => matchSubstring(r.payee, filterPayee));
-  }
-  if (filterNote) {
-    decrypted = decrypted.filter((r) => matchSubstring(r.note, filterNote));
-  }
-  if (filterAccountName) {
-    decrypted = decrypted.filter((r) =>
-      matchSubstring((r as { accountName?: string | null }).accountName, filterAccountName),
-    );
-  }
-  if (filterAccountAlias) {
-    decrypted = decrypted.filter((r) =>
-      matchSubstring((r as { accountAlias?: string | null }).accountAlias, filterAccountAlias),
-    );
-  }
-  if (filterPortfolio) {
-    decrypted = decrypted.filter((r) =>
-      matchSubstring((r as { portfolioHolding?: string | null }).portfolioHolding, filterPortfolio),
-    );
-  }
-  // NOTE: the ticker filter (`filterPortfolioTicker`) is applied SQL-side via
-  // `portfolioHoldingIds` (resolved above), not here — so it scales past the
-  // 1000-row post-decrypt window. No in-memory ticker pass needed.
-  if (filterTags) {
-    decrypted = decrypted.filter((r) => matchSubstring(r.tags, filterTags));
-  }
-
-  // Re-apply client-requested pagination after in-memory filters so the
-  // chip-filtered view doesn't spill into an empty page.
-  let total: number;
-  if (postDecryptFilter) {
-    total = decrypted.length;
-    const clientLimit = params.get("limit") ? parseInt(params.get("limit")!) : 100;
-    const clientOffset = params.get("offset") ? parseInt(params.get("offset")!) : 0;
-    decrypted = decrypted.slice(clientOffset, clientOffset + clientLimit);
-  } else {
-    total = await getTransactionCount(userId, filters);
+  // GH #465 — the "By day" view asks for each day's totals with the page.
+  // They cover the WHOLE day under the same filters (not just this page's
+  // rows), so a day split across two pages shows its full total on both.
+  if (params.get("dayTotals") === "1") {
+    const dates = rawRows.map((r) => r.date);
+    const dayTotals = await loadDayTotals(userId, filters, dates, matchedIds);
+    return NextResponse.json({ data: decrypted, total, dayTotals });
   }
 
   return NextResponse.json({ data: decrypted, total });
@@ -652,6 +637,8 @@ export async function POST(request: NextRequest) {
     // path that forgets to set it — every entry point is grep-discoverable.
     const tx = await createTransaction(auth.userId, { ...encrypted, source: "manual" }, auth.dek);
     invalidateUserTxCache(auth.userId);
+    // Keep the Payee field's suggestion list current (never fails the save).
+    await rememberPayee(auth.userId, auth.dek, data.payee, data.categoryId ?? null);
     // Portfolio lot tracking — open/close a lot when the row touches a
     // portfolio holding. Soft-fails internally; never blocks the REST
     // response on lot-side errors.
@@ -892,6 +879,8 @@ export async function PUT(request: NextRequest) {
     } catch {
       /* best-effort — never block the edit */
     }
+    // A CHANGED payee joins the suggestion list; read before the row changes.
+    await rememberPayeeIfChanged(auth.userId, auth.dek, id, data.payee, data.categoryId ?? null);
     const encrypted = encryptTxWrite(auth.dek, data);
     const tx = await updateTransaction(id, auth.userId, encrypted, auth.dek);
     invalidateUserTxCache(auth.userId);
@@ -932,6 +921,9 @@ export async function PUT(request: NextRequest) {
     if (preEditCash) {
       await markCashSnapshotsDirty(auth.userId, preEditCash.accountId, preEditCash.date);
     }
+    // GH #474 — editing a synced row counts as reviewing it. Best effort: a
+    // failure here must not fail a saved edit.
+    await markTransactionsReviewed(auth.userId, [id]).catch(() => 0);
     return NextResponse.json(
       signWarn ? { ...tx, warning: signWarn.message } : tx,
     );
@@ -974,6 +966,7 @@ export async function DELETE(request: NextRequest) {
   // paths get identical semantics. Only the HTTP shaping stays here.
   try {
     const outcome = await deleteTransactionsCascade(userId, [id], {
+      setAsideAutoBankRows: true,
       confirmReallocation,
       requireAllSeeds: true,
     });

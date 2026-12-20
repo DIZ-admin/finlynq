@@ -12,6 +12,7 @@
 import { Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
+import { useTranslations } from "next-intl";
 import {
   Card,
   CardContent,
@@ -32,6 +33,8 @@ import {
   ArrowUpFromLine,
   type LucideIcon,
 } from "lucide-react";
+import { opHrefKeepingBankRow } from "@/lib/reconcile/bank-row-prefill";
+import { readReturnTo } from "@/lib/navigation/return-to";
 import BuyForm from "@/components/portfolio/forms/BuyForm";
 import SellForm from "@/components/portfolio/forms/SellForm";
 import SwapForm from "@/components/portfolio/forms/SwapForm";
@@ -51,60 +54,43 @@ type OpKey =
   | "deposit"
   | "withdrawal";
 
+// Title + description text live in messages (portfolio.newOp.ops.<key>.*).
 interface OpTile {
   key: OpKey;
-  title: string;
-  description: string;
   icon: LucideIcon;
 }
 
 const OPS: OpTile[] = [
   {
     key: "buy",
-    title: "Buy",
-    description: "Acquire shares — debits the matching cash sleeve.",
     icon: ShoppingCart,
   },
   {
     key: "sell",
-    title: "Sell",
-    description: "Realize a position — proceeds land on the cash sleeve.",
     icon: TrendingDown,
   },
   {
     key: "swap",
-    title: "Swap",
-    description: "Sell one holding + buy another in the same account.",
     icon: ArrowRightLeft,
   },
   {
     key: "transfer",
-    title: "In-kind transfer",
-    description: "Move shares between two investment accounts.",
     icon: Send,
   },
   {
     key: "income-expense",
-    title: "Income / expense",
-    description: "Dividends, interest, custodial fees on a cash sleeve.",
     icon: Receipt,
   },
   {
     key: "fx-conversion",
-    title: "FX conversion",
-    description: "Convert one currency sleeve to another in the same account.",
     icon: Globe2,
   },
   {
     key: "deposit",
-    title: "Deposit",
-    description: "Fund a brokerage cash sleeve from a non-investment account.",
     icon: ArrowDownToLine,
   },
   {
     key: "withdrawal",
-    title: "Withdrawal",
-    description: "Move cash out of a brokerage sleeve to a non-investment account.",
     icon: ArrowUpFromLine,
   },
 ];
@@ -115,8 +101,11 @@ function isOpKey(v: string | null): v is OpKey {
 }
 
 function PortfolioNewInner() {
+  const t = useTranslations("portfolio");
   const router = useRouter();
   const params = useSearchParams();
+  // GH #512 — opened from a list (Edit on Transactions / Reconcile): go back there.
+  const returnTo = readReturnTo(params);
   const opParam = params.get("op");
   const op: OpKey | null = isOpKey(opParam) ? opParam : null;
 
@@ -128,16 +117,16 @@ function PortfolioNewInner() {
             type="button"
             variant="ghost"
             size="sm"
-            onClick={() => router.push("/portfolio/new")}
+            onClick={() => router.push(returnTo ?? "/portfolio/new")}
           >
-            <ArrowLeft className="mr-1 h-4 w-4" />
-            Operations
+            <ArrowLeft className="me-1 h-4 w-4" />
+            {returnTo ? t("newOp.back") : t("newOp.operations")}
           </Button>
           <Link
             href="/portfolio"
             className="text-sm text-muted-foreground hover:underline"
           >
-            Portfolio overview →
+            {t("newOp.overview")} <span className="inline-block rtl-mirror">→</span>
           </Link>
         </div>
         {op === "buy" && <BuyForm />}
@@ -156,16 +145,16 @@ function PortfolioNewInner() {
     <div className="container mx-auto max-w-4xl space-y-6 p-6">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-2xl font-semibold">New portfolio operation</h1>
+          <h1 className="text-2xl font-semibold">{t("newOp.title")}</h1>
           <p className="text-sm text-muted-foreground">
-            Pick the operation that matches what happened in your account.
+            {t("newOp.subtitle")}
           </p>
         </div>
         <Link
           href="/portfolio"
           className="text-sm text-muted-foreground hover:underline self-center"
         >
-          ← Portfolio
+          <span className="inline-block rtl-mirror">←</span> {t("newOp.portfolio")}
         </Link>
       </div>
 
@@ -175,7 +164,8 @@ function PortfolioNewInner() {
           return (
             <Link
               key={o.key}
-              href={`/portfolio/new?op=${o.key}`}
+              // GH #488: keep the bank row and account a Reconcile "Create" sent.
+              href={opHrefKeepingBankRow(o.key, new URLSearchParams(params.toString()))}
               className="group"
             >
               <Card className="h-full transition-colors hover:border-primary/40 hover:bg-muted/30">
@@ -184,13 +174,13 @@ function PortfolioNewInner() {
                     <div className="rounded-md border border-border/50 bg-muted/40 p-1.5">
                       <Icon className="h-4 w-4 text-primary" />
                     </div>
-                    <CardTitle>{o.title}</CardTitle>
+                    <CardTitle>{t(`newOp.ops.${o.key}.title`)}</CardTitle>
                   </div>
-                  <CardDescription>{o.description}</CardDescription>
+                  <CardDescription>{t(`newOp.ops.${o.key}.description`)}</CardDescription>
                 </CardHeader>
                 <CardContent>
                   <span className="text-xs text-muted-foreground group-hover:text-primary">
-                    Open →
+                    {t("newOp.open")} <span className="inline-block rtl-mirror">→</span>
                   </span>
                 </CardContent>
               </Card>
@@ -203,11 +193,12 @@ function PortfolioNewInner() {
 }
 
 export default function PortfolioNewPage() {
+  const t = useTranslations("portfolio");
   return (
     <Suspense
       fallback={
         <div className="container mx-auto max-w-2xl p-6 text-sm text-muted-foreground">
-          Loading…
+          {t("dividends.loading")}
         </div>
       }
     >

@@ -38,13 +38,20 @@ import {
   deleteConnectorCredentials,
 } from "./credentials";
 import { replacePendingTransactions } from "./simplefin-pending";
+import { saveHoldingSnapshot } from "./simplefin-holdings";
+import { todayISO } from "@/lib/utils/date";
 import { simplefin } from "@finlynq/import-connectors";
 import { normalizeDbRows } from "@/lib/db-utils";
 import {
   AUTO_SYNC_MIN_INTERVAL_MS,
+  accountProblemMessage,
+  isSimplefinRangeNotice,
+  lastFetchAt,
   parseSyncStatus,
   retryStampIso,
+  simplefinWindowDays,
   summarizeSimplefinSyncOutcome,
+  takeAppOpenCheck,
   type SimplefinSyncOutcome,
   type SimplefinSyncStatus,
   type SimplefinSyncTrigger,
@@ -53,8 +60,6 @@ import {
 const CONNECTOR_ID = "simplefin";
 /** Second credential slot: SimpleFIN account id → Finlynq account id (string). */
 const ACCOUNT_MAP_ID = "simplefin:accounts";
-/** How far back to pull on each sync. SimpleFIN keeps ~90 days. */
-const SYNC_LOOKBACK_DAYS = 90;
 /** Plaintext settings key holding the login auto-sync throttle timestamp (ISO). */
 const AUTOSYNC_AT_KEY = "connector:simplefin:autosync_at";
 /** Plaintext settings key holding the last sync's outcome (JSON — see simplefin-sync-status.ts). */
@@ -79,7 +84,7 @@ export interface SimplefinAccountPlan {
   name: string;
   /** ISO currency. */
   currency: string;
-  /** Transactions available for this account (last ~90d, pending excluded). */
+  /** Transactions available for this account in the requested window (44 or 89 days, pending excluded). */
   txCount: number;
   /**
    * `mapped` — already linked (from a prior sync); syncs silently.
@@ -183,9 +188,27 @@ async function fetchAndTransform(userId: string, dek: Buffer) {
   );
   if (!creds?.accessUrl) throw new SimplefinNotConnectedError();
   const client = new simplefin.SimpleFINClient(creds.accessUrl);
-  const startDate = Math.floor(Date.now() / 1000) - SYNC_LOOKBACK_DAYS * 24 * 60 * 60;
-  const resp = await client.fetchAccounts({ startDate });
-  return simplefin.simplefinToRawTransactions(resp);
+  // 44 days normally (SimpleFIN's recommended range, no warning); 89 on a first
+  // sync or after a long gap (see simplefinWindowDays).
+  const windowDays = simplefinWindowDays(lastFetchAt(await getSyncStatus(userId)));
+  const startDate = Math.floor(Date.now() / 1000) - windowDays * 24 * 60 * 60;
+  // `pending: true` asks SimpleFIN for holds too. The transform keeps them OUT of
+  // the rows that get staged (they go to `acct.pending`, a snapshot shown on
+  // Bank feeds and the account page, never the ledger), so a reversed hold just
+  // drops out of the next snapshot. Without it SimpleFIN omits most pending rows
+  // and the Pending charges card stayed empty (GH #421).
+  const resp = await client.fetchAccounts({ startDate, pending: true });
+  const result = simplefin.simplefinToRawTransactions(resp);
+  // SimpleFIN's note about the window we asked for is expected on a long
+  // window and says nothing about the user's bank: drop it from the problems.
+  const notices = result.providerErrors.filter(isSimplefinRangeNotice);
+  if (notices.length === 0) return result;
+  console.log(`[simplefin] user=${userId} range notice dropped (window=${windowDays}d)`);
+  return {
+    ...result,
+    providerErrors: result.providerErrors.filter((e) => !isSimplefinRangeNotice(e)),
+    errors: result.errors.filter((e) => !isSimplefinRangeNotice(e)),
+  };
 }
 
 // ─── Preview (detect accounts + mapping status) ─────────────────────────────
@@ -279,7 +302,8 @@ async function loadAccountsFull(
 // ─── Sync (resolve create/link choices → stage per account) ─────────────────
 
 /**
- * Pull the last ~90 days and STAGE each SimpleFIN account's rows into its own
+ * Pull the last 44 days (89 on a first sync or after a long gap, see
+ * simplefinWindowDays) and STAGE each SimpleFIN account's rows into its own
  * account-bound `staged_imports` row (source='connector') for review at
  * /import/pending. `choices` maps a SimpleFIN account id to Create-new or
  * Link-to-existing; already-mapped accounts sync without a choice. A `new`
@@ -290,7 +314,13 @@ export async function syncSimpleFin(
   dek: Buffer,
   choices: Record<string, SimplefinAccountChoice> = {},
 ): Promise<SimplefinSyncResult> {
-  const { accounts, skippedPending, errors } = await fetchAndTransform(userId, dek);
+  const { accounts, skippedPending, errors, providerErrors } = await fetchAndTransform(
+    userId,
+    dek,
+  );
+  // Problems found before any account is processed: SimpleFIN's own messages
+  // plus rows the transform rejected. Per-account failures are added below.
+  const fetchProblemCount = errors.length;
   const { byId, byName } = await loadAccountsFull(userId, dek);
   const accountMap =
     (await loadConnectorCredentials<Record<string, string>>(userId, ACCOUNT_MAP_ID, dek)) ?? {};
@@ -378,6 +408,17 @@ export async function syncSimpleFin(
       acct.pending,
     );
 
+    // GH #511: keep today's holdings (shares per symbol) BEFORE the rows are
+    // advanced, so an Auto-pilot rule recording this sync's amount-only rows
+    // as buys can already use them. A failure here never blocks the sync.
+    if (acct.holdings.length > 0) {
+      try {
+        await saveHoldingSnapshot(userId, dek, finAccountId, acct.balanceDate ?? todayISO(), acct.holdings);
+      } catch (err) {
+        console.warn("[simplefin] holdings snapshot failed:", err instanceof Error ? err.message : "unknown");
+      }
+    }
+
     if (acct.rows.length === 0) continue;
 
     // ── Stage this account's rows (bound account, source='connector') ──
@@ -385,7 +426,7 @@ export async function syncSimpleFin(
     // SimpleFIN reports the account's current balance + balance-date. Carry it
     // as the statement balance so approve seeds a `bank_daily_balances` anchor
     // (source 'upload_form') — this drives the reconcile balance check + the
-    // "Calculated / Loaded" columns. Balance-vs-90-day-window divergence is
+    // "Calculated / Loaded" columns. Balance-vs-window divergence is
     // warn-but-allow, never blocking.
     const parseResult: ParseSuccess = {
       rows,
@@ -442,14 +483,26 @@ export async function syncSimpleFin(
       sweptStaleRows: advance.sweptStaleRows,
     });
    } catch (err) {
-      errors.push(
-        `Account "${acct.name}": ${err instanceof Error ? err.message : "sync failed"}`,
-      );
+      // The full error goes to the server log (no account name: names are
+      // encrypted at rest); the user gets a readable line naming the account.
+      console.warn(`[simplefin] user=${userId} an account failed to stage:`, err);
+      errors.push(accountProblemMessage(acct.name, err));
     }
   }
 
   if (mapDirty) {
     await saveConnectorCredentials(userId, ACCOUNT_MAP_ID, dek, accountMap);
+  }
+
+  if (errors.length > 0) {
+    // Counts only. The texts can name a bank or an account, and the user sees
+    // them on the Bank feeds page; the log only has to say which kind occurred.
+    console.warn(
+      `[simplefin] user=${userId} sync problems=${errors.length}` +
+        ` simplefin=${providerErrors.length}` +
+        ` rows=${fetchProblemCount - providerErrors.length}` +
+        ` accounts=${errors.length - fetchProblemCount}`,
+    );
   }
 
   return { staged, accountsCreated, skippedNoChoice, skippedPending, errors };
@@ -613,4 +666,25 @@ export function enqueueAutoSyncSimpleFin(userId: string, dek: Buffer): void {
       console.warn(`[simplefin-autosync] user=${userId} failed:`, err);
     }
   })();
+}
+
+const appOpenGlobal = globalThis as { __pfSimplefinAppOpenChecks?: Map<string, number> };
+
+/**
+ * Offer the 12h auto-sync when a signed-in user opens the app (in-app feedback
+ * #29: the apps keep people signed in, so a login-only sync rarely ran and
+ * users pressed Sync now every day). Called from GET /api/auth/session, which
+ * the web app hits on every page load and tab focus and the phone app on every
+ * start and resume. Deliberately NOT from GET /api/dashboard: that route runs
+ * inside withOp, so the sync's queries would be billed to it. Needs the session's
+ * DEK: the access URL is encrypted with it, so a locked session can't sync.
+ * The in-process gate keeps these frequent calls off the database; the slot
+ * claim inside `maybeAutoSyncSimpleFin` still decides whether a sync runs.
+ * Never throws, never waits for the sync.
+ */
+export function enqueueAutoSyncOnAppOpen(userId: string, dek: Buffer | null): void {
+  if (!dek) return;
+  const checks = (appOpenGlobal.__pfSimplefinAppOpenChecks ??= new Map());
+  if (!takeAppOpenCheck(checks, userId)) return;
+  enqueueAutoSyncSimpleFin(userId, dek);
 }

@@ -841,6 +841,24 @@ async function deleteAllUserDataTx(tx: TxClient, userId: string) {
   await tx.delete(s.loans).where(eq(s.loans.userId, userId));
   await tx.delete(s.budgets).where(eq(s.budgets.userId, userId));
   await tx.delete(s.budgetTemplates).where(eq(s.budgetTemplates.userId, userId));
+  // Budget v2 — before categories (their category_id cascades, but a group
+  // row has none and must go by user_id anyway).
+  await tx.delete(s.budgetLineSettings).where(eq(s.budgetLineSettings.userId, userId));
+  await tx.delete(s.budgetGroupAmounts).where(eq(s.budgetGroupAmounts.userId, userId));
+  await tx.delete(s.budgetValueAmounts).where(eq(s.budgetValueAmounts.userId, userId));
+  await tx.delete(s.budgetCarryoverSets).where(eq(s.budgetCarryoverSets.userId, userId));
+  await tx.delete(s.budgetRules).where(eq(s.budgetRules.userId, userId));
+  // FINLYNQ-219 guidance notes: revisions first (they reference the notes).
+  await tx.delete(s.userGuidanceNoteRevisions).where(eq(s.userGuidanceNoteRevisions.userId, userId));
+  await tx.delete(s.userGuidanceNotes).where(eq(s.userGuidanceNotes.userId, userId));
+  // GH #427 saved reports / Transactions views (no FK children or parents).
+  await tx.delete(s.savedViews).where(eq(s.savedViews.userId, userId));
+  // Forecast (2026-11-25): snapshots and revisions before scenarios (they
+  // reference them); variants reference parents in the same table, which one
+  // statement deleting all of the user's rows satisfies.
+  await tx.delete(s.forecastSnapshots).where(eq(s.forecastSnapshots.userId, userId));
+  await tx.delete(s.forecastScenarioRevisions).where(eq(s.forecastScenarioRevisions.userId, userId));
+  await tx.delete(s.forecastScenarios).where(eq(s.forecastScenarios.userId, userId));
   await tx.delete(s.transactionRules).where(eq(s.transactionRules.userId, userId));
   await tx.delete(s.importTemplates).where(eq(s.importTemplates.userId, userId));
   await tx.delete(s.transactions).where(eq(s.transactions.userId, userId));
@@ -861,6 +879,11 @@ async function deleteAllUserDataTx(tx: TxClient, userId: string) {
   // security identities SURVIVED an account deletion. The table has NO FK to
   // `users` at all — neither delete path reached it.
   await tx.delete(s.securities).where(eq(s.securities.userId, userId));
+  // GH #496 category attributes (encrypted names): assignments, then values,
+  // then the attributes, all before categories.
+  await tx.delete(s.categoryAttributeAssignments).where(eq(s.categoryAttributeAssignments.userId, userId));
+  await tx.delete(s.categoryAttributeValues).where(eq(s.categoryAttributeValues.userId, userId));
+  await tx.delete(s.categoryAttributes).where(eq(s.categoryAttributes.userId, userId));
   await tx.delete(s.categories).where(eq(s.categories.userId, userId));
   // Staged import pipeline — MUST precede `accounts`. Both reference it with
   // ON DELETE NO ACTION (`staged_imports.bound_account_id`,
@@ -872,6 +895,12 @@ async function deleteAllUserDataTx(tx: TxClient, userId: string) {
   // NOT NULL ON DELETE CASCADE off staged_imports, so the child goes first.
   await tx.delete(s.stagedTransactions).where(eq(s.stagedTransactions.userId, userId));
   await tx.delete(s.stagedImports).where(eq(s.stagedImports.userId, userId));
+  // GH #420: cascades off accounts anyway; deleted explicitly so the coverage
+  // gate sees it and the encrypted image never outlives its account.
+  await tx.delete(s.accountLogos).where(eq(s.accountLogos.userId, userId));
+  await tx.delete(s.subscriptionDismissals).where(eq(s.subscriptionDismissals.userId, userId));
+  // The payee suggestion list (encrypted names). Its category FK is SET NULL.
+  await tx.delete(s.payees).where(eq(s.payees.userId, userId));
   await tx.delete(s.accounts).where(eq(s.accounts.userId, userId));
 
   // ── Portfolio snapshot / lot bookkeeping ──────────────────────────────────
@@ -957,6 +986,14 @@ async function deleteAllUserDataTx(tx: TxClient, userId: string) {
   await tx
     .delete(s.simplefinPendingTransactions)
     .where(eq(s.simplefinPendingTransactions.userId, userId));
+  await tx
+    .delete(s.simplefinHoldingSnapshots)
+    .where(eq(s.simplefinHoldingSnapshots.userId, userId));
+  // GH #501: passkeys and their device fallback. Their wrapped copies of the
+  // data key would be stale after a password reset (new DEK), and Clear All
+  // Data drops every other sign-in too (OAuth tokens, recovery codes).
+  await tx.delete(s.passkeyDevices).where(eq(s.passkeyDevices.userId, userId));
+  await tx.delete(s.userPasskeys).where(eq(s.userPasskeys.userId, userId));
   await tx.delete(s.passwordResetTokens).where(eq(s.passwordResetTokens.userId, userId));
   await tx.delete(s.oauthAccessTokens).where(eq(s.oauthAccessTokens.userId, userId));
   await tx.delete(s.oauthAuthorizationCodes).where(eq(s.oauthAuthorizationCodes.userId, userId));
@@ -966,6 +1003,10 @@ async function deleteAllUserDataTx(tx: TxClient, userId: string) {
     // (best-effort; don't cascade-delete unrelated admin-inbox content).
     await tx.delete(s.incomingEmails).where(eq(s.incomingEmails.toAddress, userImportEmail));
   }
+
+  // GH #500 — MFA recovery codes. Wipe clears MFA (new data key), so the
+  // codes that stood in for it go too.
+  await tx.delete(s.mfaRecoveryCodes).where(eq(s.mfaRecoveryCodes.userId, userId));
 
   // FINLYNQ-301 — per-user prompt completion acks (generic decision surface).
   await tx.delete(s.userPromptAcks).where(eq(s.userPromptAcks.userId, userId));

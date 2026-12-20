@@ -28,7 +28,7 @@ import {
   getRateMap,
   convertWithRateMap,
 } from "../src/lib/fx-service.js";
-import { SUPPORTED_CURRENCIES } from "../src/lib/fx/supported-currencies.js";
+import { supportedCurrencyEnum } from "./tools/_shared.js";
 import { resolveTxAmountsCore } from "../src/lib/currency-conversion.js";
 import {
   invalidateUser as invalidateUserTxCache,
@@ -53,6 +53,7 @@ import {
 } from "../src/lib/csv-parser.js";
 import { parseOfx } from "../src/lib/ofx-parser.js";
 import { type RawTransaction } from "../src/lib/import-pipeline.js";
+import { GUIDE_MODULE_IDS, findGuideModule } from "../src/lib/guides/registry.js";
 
 // FINLYNQ-84: rules are JSONB conditions+actions. Stdio matcher mirrors
 // the structure from src/lib/auto-categorize.ts but trims to what stdio
@@ -344,6 +345,10 @@ async function autoCategory(sqlite: PgCompatDb, userId: string, payee: string): 
   return hist?.category_id ?? null;
 }
 
+// FINLYNQ-219: the guide modules are written for the web (HTTP) connection.
+const STDIO_GUIDE_NOTE =
+  "This guide is written for the web (HTTP) connection. Over this local connection some tool names differ (see topic='tools') and the user's personal notes (get_guidance / manage_guidance_notes) are not available, since they need the user's encryption key.";
+
 const PORTFOLIO_DISCLAIMER =
   "⚠️ DISCLAIMER: This analysis is for informational purposes only and does not constitute financial advice. Past performance is not indicative of future results. Consult a qualified financial advisor before making investment decisions.";
 
@@ -366,11 +371,7 @@ function sqliteErr(msg: string) {
   return { content: [{ type: "text" as const, text: `Error: ${msg}` }], isError: true };
 }
 
-// Issue #206 — currency enum widened to the full SUPPORTED_CURRENCIES list
-// (32 fiats + 4 cryptos + 4 metals). Mirrors register-tools-pg.ts.
-const supportedCurrencyEnum = z.enum(
-  SUPPORTED_CURRENCIES as unknown as [string, ...string[]]
-);
+// Record-currency param shared with the HTTP tools (tools/_shared.ts).
 
 /**
  * Stream D Phase 4 refusal helper (2026-05-03).
@@ -698,7 +699,10 @@ export function registerCoreTools(server: McpServer, sqlite: PgCompatDb, opts: C
 
       const uncategorized = await sqlite.prepare(
         `SELECT id, payee, amount, tags FROM transactions
-         WHERE user_id = ? AND category_id IS NULL ORDER BY date DESC LIMIT ?`
+         WHERE user_id = ? AND category_id IS NULL
+           AND portfolio_holding_id IS NULL
+           AND link_id IS NULL AND trade_link_id IS NULL AND swap_link_id IS NULL
+         ORDER BY date DESC LIMIT ?`
       ).all(userId, maxRows) as Array<{ id: number; payee: string; amount: number; tags: string }>;
 
       if (uncategorized.length === 0) {
@@ -1121,7 +1125,7 @@ export function registerCoreTools(server: McpServer, sqlite: PgCompatDb, opts: C
             `(total ${plan.ids.length} rows). Re-run with confirm_cascade: true to proceed.`,
           );
         }
-        const outcome = await deleteTransactionsCascade(userId, [id], { plan });
+        const outcome = await deleteTransactionsCascade(userId, [id], { plan, setAsideAutoBankRows: true });
         if (!outcome.ok) return sqliteErr(outcome.message);
         const extra = outcome.deletedIds.length > 1
           ? ` (cascaded to ${outcome.deletedIds.length} linked rows: #${outcome.deletedIds.join(", #")})`
@@ -1368,23 +1372,34 @@ export function registerCoreTools(server: McpServer, sqlite: PgCompatDb, opts: C
       ).get(userId, id) as { id: number } | undefined;
       if (!cat) return sqliteErr(`Category #${id} not found or not owned by you.`);
 
-      const txCount = (await sqlite.prepare(
-        `SELECT COUNT(*) as cnt FROM transactions WHERE user_id = ? AND category_id = ?`
-      ).get(userId, id) as { cnt: number }).cnt;
-      // FINLYNQ-84: actions are JSONB. Count rules whose actions JSONB array
-      // contains a set_category action with this category id.
-      const ruleCount = (await sqlite.prepare(
+      // Every ON DELETE NO ACTION referent, through the same helper as the web
+      // route and the HTTP tool (budgets, budget templates, recurring
+      // transactions and splits used to reach Postgres as a raw 23503). The
+      // helper runs on the shared `@/db` adapter the stdio entry bootstraps;
+      // if that check can't run, refuse rather than attempt the delete.
+      let blockedMessage: string | null = null;
+      try {
+        const [{ db }, { getCategoryDeleteBlockers, categoryDeleteBlockedMessage }] = await Promise.all([
+          import("../src/db/index.js"),
+          import("../src/lib/categories/delete-blockers.js"),
+        ]);
+        const blockers = await getCategoryDeleteBlockers(db, userId, id);
+        if (blockers.length > 0) blockedMessage = categoryDeleteBlockedMessage(blockers);
+      } catch (e) {
+        return sqliteErr(
+          `Could not check what still uses category #${id}, so it was not deleted: ${e instanceof Error ? e.message : String(e)}`,
+        );
+      }
+      // FINLYNQ-84: actions are JSONB, not a foreign key. Count rules whose
+      // actions array contains a set_category action with this category id.
+      const ruleCount = Number((await sqlite.prepare(
         `SELECT COUNT(*) as cnt FROM transaction_rules
          WHERE user_id = ? AND actions @> ?::jsonb`
-      ).get(userId, JSON.stringify([{ kind: "set_category", categoryId: id }])) as { cnt: number }).cnt;
-      const subscriptionCount = (await sqlite.prepare(
-        `SELECT COUNT(*) as cnt FROM subscriptions WHERE user_id = ? AND category_id = ?`
-      ).get(userId, id) as { cnt: number }).cnt;
+      ).get(userId, JSON.stringify([{ kind: "set_category", categoryId: id }])) as { cnt: number }).cnt);
 
-      if (Number(txCount) + Number(ruleCount) + Number(subscriptionCount) > 0) {
-        return sqliteErr(
-          `Category #${id} still referenced by ${txCount} transaction(s), ${ruleCount} rule(s), ${subscriptionCount} subscription(s). Reassign dependents first.`
-        );
+      if (blockedMessage || ruleCount > 0) {
+        const parts = [blockedMessage, ruleCount > 0 ? `${ruleCount} rule(s) still set this category; change or delete them first.` : null];
+        return sqliteErr(`Category #${id}: ${parts.filter(Boolean).join(" ")}`);
       }
 
       await sqlite.prepare(`DELETE FROM categories WHERE id = ? AND user_id = ?`).run(id, userId);
@@ -1831,7 +1846,7 @@ export function registerCoreTools(server: McpServer, sqlite: PgCompatDb, opts: C
     "finlynq_help",
     "Discover available tools, schema, and usage examples",
     {
-      topic: z.enum(["tools", "schema", "examples", "write", "portfolio"]).optional(),
+      topic: z.enum([...new Set(["tools", "schema", "examples", "write", "portfolio", ...GUIDE_MODULE_IDS])] as [string, ...string[]]).optional().describe("Help topic (default: tools). Workflow guides: " + GUIDE_MODULE_IDS.join(", ") + "."),
       tool_name: z.string().optional().describe("Get help for a specific tool"),
     },
     async ({ topic, tool_name }) => {
@@ -1900,7 +1915,13 @@ export function registerCoreTools(server: McpServer, sqlite: PgCompatDb, opts: C
         tools: ["get_portfolio_analysis", "get_portfolio_performance", "analyze_holding", "trace_holding_quantity", "get_investment_insights"],
         modes: "get_investment_insights supports mode: 'patterns' (default) | 'rebalancing' (needs targets) | 'benchmark' (needs benchmark)",
         disclaimer: PORTFOLIO_DISCLAIMER,
+        guide_markdown: findGuideModule("portfolio")?.markdown,
+        guide_note: STDIO_GUIDE_NOTE,
       });
+
+      // FINLYNQ-219: the workflow guides shared with the web connection.
+      const guide = findGuideModule(t);
+      if (guide) return dataResponse({ topic: guide.id, title: guide.title, markdown: guide.markdown, guide_note: STDIO_GUIDE_NOTE });
 
       if (t === "write") return dataResponse({
         primary_add: "record_transaction — smart defaults, fuzzy matching",
@@ -2010,7 +2031,7 @@ export function registerCoreTools(server: McpServer, sqlite: PgCompatDb, opts: C
     async ({ loan_id, as_of_date, reportingCurrency }) => {
       const reporting = await resolveReportingCurrencyStdio(sqlite, userId, reportingCurrency);
       const loan = await sqlite.prepare(
-        `SELECT id, principal, annual_rate, term_months, start_date, payment_amount, payment_frequency, extra_payment, residual_value, manual_schedule, interest_overrides, interest_method, interest_amount, currency FROM loans WHERE id = ? AND user_id = ?`
+        `SELECT id, principal, annual_rate, term_months, start_date, payment_amount, payment_frequency, extra_payment, residual_value, manual_schedule, interest_overrides, payment_overrides, interest_method, interest_amount, payment_count, currency FROM loans WHERE id = ? AND user_id = ?`
       ).get(loan_id, userId) as SqliteRow | undefined;
       if (!loan) return sqliteErr(`Loan #${loan_id} not found`);
       // Issue #213 — guard against legacy bad start_date so this tool no
@@ -2090,7 +2111,7 @@ export function registerCoreTools(server: McpServer, sqlite: PgCompatDb, opts: C
     async ({ strategy, extra_payment, reportingCurrency }) => {
       const reporting = await resolveReportingCurrencyStdio(sqlite, userId, reportingCurrency);
       const loans = await sqlite.prepare(
-        `SELECT id, principal, annual_rate, term_months, start_date, payment_amount, payment_frequency, extra_payment, residual_value, manual_schedule, interest_overrides, interest_method, interest_amount, currency FROM loans WHERE user_id = ?`
+        `SELECT id, principal, annual_rate, term_months, start_date, payment_amount, payment_frequency, extra_payment, residual_value, manual_schedule, interest_overrides, payment_overrides, interest_method, interest_amount, payment_count, currency FROM loans WHERE user_id = ?`
       ).all(userId) as SqliteRow[];
       if (!loans.length) return txt({ success: true, data: { message: "No loans found", strategies: {} } });
       // FINLYNQ-123: snowball ranks by balance and the extra_payment budget is
@@ -3068,6 +3089,9 @@ export function registerCoreTools(server: McpServer, sqlite: PgCompatDb, opts: C
         if (!check.valid) return sqliteErr(`Confirmation token invalid: ${check.reason}. Re-run preview_bulk_delete.`);
         if (ids.length === 0) return txt({ success: true, data: { deleted: 0 } });
         const placeholders = ids.map(() => "?").join(",");
+        // Stamp BEFORE the delete: the marker reads each row's account + date.
+        const { stampSnapshotDirtyForTxIds } = await import("../src/lib/transactions/snapshot-dirty-for-tx.js");
+        await stampSnapshotDirtyForTxIds(userId, ids);
         await sqlite.prepare(`DELETE FROM transactions WHERE id IN (${placeholders}) AND user_id = ?`).run(...ids, userId);
         invalidateUserTxCache(userId);
         return txt({ success: true, data: { deleted: ids.length } });

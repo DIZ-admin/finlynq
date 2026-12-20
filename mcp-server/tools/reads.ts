@@ -5,7 +5,15 @@
  * are the enclosing function wrapper + the shared-state destructure from ctx.
  * Do not reformat or re-logic the handlers.
  */
+import { listAttributes } from "../../src/lib/category-attributes/store";
+import { assignmentsFor, buildAttributeRollup, rollupTotals } from "../../src/lib/category-attributes/tree";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { loadBudgetMonth } from "../../src/lib/budgets/load-month";
+import { spendingUnits } from "../../src/lib/budgets/month-units";
+import type { BudgetLine, LinePlan } from "../../src/lib/budgets/month";
+import { GUIDE_MODULES, GUIDE_MODULE_IDS, findGuideModule, guideModuleSummary } from "../../src/lib/guides/registry";
+import { creditUsage } from "../../src/lib/accounts/credit-limit";
+import { nextPaymentDue } from "../../src/lib/accounts/payment-due";
 import {
   q,
   err,
@@ -31,7 +39,12 @@ import {
 } from "../../src/lib/crypto/encrypted-columns";
 import {
   getRate,
+  getRateMap,
 } from "../../src/lib/fx-service";
+import {
+  mergeFlowSlices,
+  type FlowSlice,
+} from "../../src/lib/reports/flow-slices";
 import {
   todayISO,
 } from "../../src/lib/utils/date";
@@ -75,13 +88,20 @@ import {
 import {
 } from "../../src/lib/loan-calculator";
 
+/**
+ * GH #518: a slice's stored reporting total, or NULL when any row in it has
+ * no `reporting_amount` yet (then `convertReportingSlice` converts the whole
+ * slice's `amount` instead of trusting a partial sum).
+ */
+const FLOW_REPORTING_TOTAL = sql`CASE WHEN COUNT(t.reporting_amount) = COUNT(*) THEN SUM(t.reporting_amount) END`;
+
 export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
   const { db, userId, dek } = ctx;
 
   // ── get_account_balances ───────────────────────────────────────────────────
   server.tool(
     "get_account_balances",
-    "Get current balances for all accounts. Each account's balance is in its own (account) currency. INVESTMENT accounts are valued at MARKET (current `holdings.value`, cash sleeve included), matching the web dashboard — but only on OAuth/built-in-chat connections that carry a decryption key; over a `pf_` API key (no key) investment accounts fall back to ledger (net contributions = SUM(transactions.amount)) and a top-level `note` explains the fallback. Each account row carries `isInvestment` and `basis` ('market'|'ledger'; `balanceBasis` kept as a deprecated alias through v4.1); market-valued rows also carry `asOf`, `costBasis`, and `cashFlowBasis` (the underlying tx-sum). Pass `basis:'ledger'` to force ledger (net-contribution) valuation for every account. When reportingCurrency is set, also returns a unified total converted to that currency. Default reporting = user's display currency.",
+    "Get current balances for all accounts. Each account's balance is in its own (account) currency. INVESTMENT accounts are valued at MARKET (current `holdings.value`, cash sleeve included), matching the web dashboard — but only on OAuth/built-in-chat connections that carry a decryption key; over a `pf_` API key (no key) investment accounts fall back to ledger (net contributions = SUM(transactions.amount)) and a top-level `note` explains the fallback. Each account row carries `isInvestment` and `basis` ('market'|'ledger'; `balanceBasis` = deprecated alias); market-valued rows also carry `asOf`, `costBasis`, and `cashFlowBasis` (the underlying tx-sum). A card with a limit carries `credit` (limit, available, usedPct). Pass `basis:'ledger'` to force ledger (net-contribution) valuation everywhere. Also returns a unified total in `reportingCurrency` (default: the user's display currency).",
     {
       currency: z.string().optional().describe("Filter rows by currency (ISO code, e.g. USD/CAD/EUR; omit or 'all' for every currency)"),
       reportingCurrency: z.string().optional().describe("ISO code (USD/CAD/EUR/...) — if set, response includes per-account converted balance + a grand total in this currency. Defaults to user's display currency."),
@@ -90,21 +110,21 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
     async ({ currency, reportingCurrency, basis }) => {
       const raw = await q(db, sql`
         SELECT a.id, a.name_ct, a.alias_ct, a.type, a."group", a.currency,
-               a.is_investment,
+               a.is_investment, a.credit_limit, a.payment_due_day,
                COALESCE(SUM(t.amount), 0) AS balance
         FROM accounts a
         LEFT JOIN transactions t ON a.id = t.account_id AND t.user_id = ${userId}
         WHERE a.user_id = ${userId}
           ${currency && currency !== "all" ? sql`AND a.currency = ${currency}` : sql``}
-        GROUP BY a.id, a.name_ct, a.alias_ct, a.type, a."group", a.currency, a.is_investment
+        GROUP BY a.id, a.name_ct, a.alias_ct, a.type, a."group", a.currency, a.is_investment, a.credit_limit, a.payment_due_day
         ORDER BY a.type, a."group", a.id
       `);
       // Stream D: decrypt name + alias before returning. Drop the internal
       // _ct columns AND the raw is_investment flag from the response (the
       // overlay re-surfaces a typed `isInvestment` instead).
       const decrypted = decryptNameish(raw, dek).map((r) => {
-        const { name_ct, alias_ct, is_investment, ...rest } = r;
-        void name_ct; void alias_ct; void is_investment;
+        const { name_ct, alias_ct, is_investment, credit_limit, payment_due_day, ...rest } = r;
+        void name_ct; void alias_ct; void is_investment; void credit_limit; void payment_due_day;
         return rest;
       });
 
@@ -177,6 +197,30 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
           basis: ov.balanceBasis,
           balanceBasis: ov.balanceBasis,
         };
+        // GH #493: cards and credit lines with a limit set.
+        const credit = creditUsage({
+          type: String(r.type),
+          balance: rawBalance,
+          creditLimit: raw[i].credit_limit == null ? null : Number(raw[i].credit_limit),
+        });
+        if (credit) {
+          out.credit = {
+            limit: tagAmount(credit.limit, ccy, "account"),
+            available: tagAmount(credit.available, ccy, "account"),
+            usedPct: Math.round(credit.used * 1000) / 10,
+          };
+        }
+        // GH #510: cards with a payment due day set (server's calendar day).
+        const due = nextPaymentDue(
+          {
+            type: String(r.type),
+            paymentDueDay: raw[i].payment_due_day == null ? null : Number(raw[i].payment_due_day),
+          },
+          new Date().toISOString().slice(0, 10),
+        );
+        if (due) {
+          out.paymentDue = { day: Number(raw[i].payment_due_day), nextDate: due.date, daysUntil: due.days };
+        }
         if (ov.balanceBasis === "market") {
           // Market-valued investment rows: surface `asOf` (basis === 'market'),
           // the remaining cost basis, and the net-contribution figure (the
@@ -202,7 +246,7 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
   // ── search_transactions ────────────────────────────────────────────────────
   server.tool(
     "search_transactions",
-    "Flexible transaction search with partial payee match, amount range, date range, category, and tags. Each row carries both entered (user-typed) and account (settlement) amounts; pass reportingCurrency to also include a converted reporting amount per row. For dedup workflows on blank-payee imports, pass `account_id` (FK fast-path) — a year of activity in one account easily exceeds the default 50-row limit, so raise `limit` accordingly. Each row includes `quantity` (nullable; positive for buys, negative for sells; null for cash-proxy and non-investment transactions).",
+    "Flexible transaction search with partial payee match, amount range, date range, category, and tags. Each row carries both entered (user-typed) and account (settlement) amounts; pass reportingCurrency to also include a converted reporting amount per row. For dedup workflows on blank-payee imports, pass `account_id` (FK fast-path) — a year of activity in one account easily exceeds the default 50-row limit, so raise `limit` accordingly. Each row includes `quantity` (nullable; positive for buys, negative for sells; null for cash-proxy and non-investment transactions) and `merchant_category_code` (the bank's 4-digit merchant category code, or null).",
     {
       payee: z.string().optional().describe("Partial payee/merchant name match"),
       min_amount: z.number().optional().describe("Minimum amount"),
@@ -210,13 +254,16 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
       start_date: ymdDate.optional().describe("Start date (YYYY-MM-DD)"),
       end_date: ymdDate.optional().describe("End date (YYYY-MM-DD)"),
       category: z.string().optional().describe("Category name (exact)"),
+      exclude_category_ids: z.array(z.number().int().positive()).max(100).optional().describe("Leave out transactions in these category ids; uncategorized rows stay. Ids from get_categories."),
       tags: z.string().optional().describe("Tag to search for (partial match)"),
       account_id: z.number().int().optional().describe("Filter to transactions in this accounts.id (FK fast-path; useful for dedup against blank-payee bank-imported transfers where text search misses)."),
       portfolio_holding_id: z.number().int().optional().describe("Filter to transactions bound to this portfolio_holdings.id (FK fast-path; cheaper than substring search)"),
+      external_id: z.string().optional().describe("Exact match on the id another system gave the charge (set through manage_transactions)."),
+      merchant_category_code: z.string().regex(/^\d{4}$/).optional().describe("Exact match on the bank's 4-digit merchant category code (e.g. 5812 restaurants)."),
       limit: z.number().optional().describe("Max results (default 50)"),
       reportingCurrency: z.string().optional().describe("ISO code; if set, each row gets a reportingAmount converted to this currency. Defaults to user's display currency."),
     },
-    async ({ payee, min_amount, max_amount, start_date, end_date, category, tags, account_id, portfolio_holding_id, limit, reportingCurrency }) => {
+    async ({ payee, min_amount, max_amount, start_date, end_date, category, exclude_category_ids, tags, account_id, portfolio_holding_id, external_id, merchant_category_code, limit, reportingCurrency }) => {
       const lim = limit ?? 50;
       // Push amount/date/category to SQL; payee/tags filter must happen in memory
       // after decryption when the data is encrypted. Fetch a larger window then
@@ -237,11 +284,15 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
                c.name_ct AS category_ct, c.type AS category_type,
                t.currency, t.amount, t.entered_currency, t.entered_amount, t.entered_fx_rate,
                t.payee, t.note, t.tags, t.portfolio_holding_id, t.quantity,
-               t.created_at, t.updated_at, t.source
+               t.created_at, t.updated_at, t.source, t.external_id,
+               t.merchant_category_code
         FROM transactions t
         LEFT JOIN accounts a ON t.account_id = a.id
         LEFT JOIN categories c ON t.category_id = c.id
         WHERE t.user_id = ${userId}
+          ${external_id ? sql`AND t.external_id = ${external_id.trim()}` : sql``}
+          ${exclude_category_ids && exclude_category_ids.length > 0 ? sql`AND (t.category_id IS NULL OR t.category_id NOT IN (${sql.join(exclude_category_ids.map((id) => sql`${id}`), sql`, `)}))` : sql``}
+          ${merchant_category_code ? sql`AND t.merchant_category_code = ${merchant_category_code}` : sql``}
           ${min_amount !== undefined ? sql`AND t.amount >= ${min_amount}` : sql``}
           ${max_amount !== undefined ? sql`AND t.amount <= ${max_amount}` : sql``}
           ${start_date ? sql`AND t.date >= ${start_date}` : sql``}
@@ -312,38 +363,107 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
   // ── get_budget_summary ─────────────────────────────────────────────────────
   server.tool(
     "get_budget_summary",
-    "Get budget vs actual spending for a specific month. Amounts are in the user's display currency (default reporting); pass reportingCurrency to override.",
+    "Get the month's cash-flow budget: income, spending per category, group or attribute value, debt payments, left to plan. Each line has budget vs actual and left (incl. carryover); a line with budget rules also has `rules` (from_rules + adjustment, or only_this_amount). `structure` says what the budget is built on; under a category attribute (or a leaf budget with view_attribute_id) `tree` rolls it up by value and `not_in_budget` lists categories with no value (counted in cash flow, never budgeted). Amounts are in the user's display currency; pass reportingCurrency to override.",
     {
       month: ymPeriod.describe("Month in YYYY-MM format"),
       reportingCurrency: z.string().optional().describe("ISO code for unified totals; defaults to user's display currency."),
+      view_attribute_id: z.number().int().positive().optional().describe("Leaf budgets only: roll the budget up by this category attribute (read only)."),
     },
-    async ({ month, reportingCurrency }) => {
-      const reporting = await resolveReportingCurrency(db, userId, reportingCurrency);
-      const [y, m] = month.split("-").map(Number);
-      const startDate = `${month}-01`;
-      const endDate = `${month}-${new Date(y, m, 0).getDate()}`;
-      // Stream D: GROUP BY c.id so encrypted rows don't bucket together.
-      const rawRows = await q(db, sql`
-        SELECT b.id, c.name_ct AS category_ct, c."group" AS category_group,
-               b.amount AS budget,
-               COALESCE(ABS(SUM(CASE WHEN t.date >= ${startDate} AND t.date <= ${endDate} THEN t.amount ELSE 0 END)), 0) AS spent
-        FROM budgets b
-        JOIN categories c ON b.category_id = c.id AND c.user_id = ${userId}
-        LEFT JOIN transactions t ON t.category_id = c.id AND t.user_id = ${userId}
-        WHERE b.month = ${month} AND b.user_id = ${userId}
-        GROUP BY b.id, c.id, c.name_ct, c."group", b.amount
-        ORDER BY c."group"
-      `);
-      const rows = rawRows.map((r) => {
-        const { category_ct, ...rest } = r;
-        return {
-          ...rest,
-          category: category_ct && dek ? decryptField(dek, category_ct) : null,
-        };
+    async ({ month, reportingCurrency, view_attribute_id }) => {
+      // Budget v2 (2026-10-30): the same month model the Budgets page shows
+      // (src/lib/budgets/load-month.ts). Spending excludes accounts set to
+      // count as debt payments or not at all, so loan interest is not counted
+      // twice; flows use stored reporting amounts (FINLYNQ-123).
+      const b = await loadBudgetMonth(userId, dek, month, reportingCurrency ?? null, { viewAttributeId: view_attribute_id ?? null });
+      // Budget rules (plan/budget-rules.md): how an open month's budget is made
+      // up. Absent for a line with no rules; a month that has ended is a plain value.
+      const rules = (p: LinePlan | null | undefined) =>
+        p
+          ? {
+              rule_count: p.ruleCount,
+              from_rules: p.open ? p.fromRules : null,
+              adjustment: p.open ? p.adjustment : null,
+              only_this_amount: p.open ? p.override : null,
+              month_ended: !p.open,
+            }
+          : undefined;
+      const line = (l: BudgetLine) => ({
+        category: l.name,
+        category_id: l.categoryId,
+        budgeted: l.budgeted,
+        actual: l.actual,
+        left: l.left,
+        carried_in: l.carriedIn,
+        rollover: l.rollover,
+        upcoming: l.upcoming || undefined,
+        status: l.status,
+        rules: rules(l.plan),
       });
-      // FINLYNQ-268 (phase 4, flow axis): budget figures are cash-flow totals
-      // (SUM(transactions.amount) vs budget), not portfolio valuation.
-      return dataResponse({ rows, reportingCurrency: reporting, basis: "cash_flow" });
+      // GH #509: the budget by an attribute (plan/budget-attribute-rollups.md).
+      type TreeNode = NonNullable<typeof b.tree>["spending"][number];
+      const node = (n: TreeNode): Record<string, unknown> => ({
+        [n.kind === "value" ? "attribute_value_id" : "category_id"]: n.id,
+        name: n.name,
+        side: n.side,
+        is_line: n.isLine || undefined,
+        in_line: n.inLine || undefined,
+        budgeted: n.budgeted,
+        actual: n.actual,
+        left: n.left,
+        children: n.children.length ? n.children.map(node) : undefined,
+      });
+      const tree = b.tree
+        ? {
+            attribute_id: b.tree.attributeId,
+            attribute: b.tree.attributeName,
+            is_structure: b.tree.asStructure,
+            income: b.tree.income.map(node),
+            spending: b.tree.spending.map(node),
+            not_in_budget: {
+              actual: b.tree.notInBudget.actual,
+              categories: b.tree.notInBudget.categories.map((c) => ({ category_id: c.categoryId, name: c.name, actual: c.actual, reason: c.reason })),
+            },
+          }
+        : undefined;
+      return dataResponse({
+        month: b.month,
+        reportingCurrency: b.currency,
+        basis: "cash_flow",
+        structure: b.structure.kind === "attribute" ? { kind: "attribute", attribute_id: b.structure.attributeId, attribute: b.structure.attributeName } : { kind: b.structure.kind },
+        summary: b.summary,
+        counts: b.counts,
+        // A value budgeted as one line is ONE income line (its categories have no budget).
+        income: b.income.flatMap((g): Array<Record<string, unknown>> =>
+          g.byGroup
+            ? [{ attribute_value_id: Number(g.key.slice(2)), category: g.name, budgeted: g.budgeted, actual: g.actual, left: g.left, status: g.status, rules: rules(g.plan) }]
+            : g.lines.map(line),
+        ),
+        spending: b.spending.map((g) => ({
+          ...(g.key.startsWith("v:") ? { attribute_value_id: Number(g.key.slice(2)) } : {}),
+          group: g.name,
+          by_group: g.byGroup,
+          budgeted: g.budgeted,
+          spent: g.actual,
+          left: g.left,
+          carried_in: g.carriedIn,
+          rollover: g.rollover,
+          rules: g.byGroup ? rules(g.plan) : undefined,
+          lines: g.lines.map(line),
+        })),
+        debt_payments: b.debt.map((d) => ({
+          name: d.name,
+          account_id: d.accountId,
+          planned: d.planned,
+          paid: d.paid,
+          principal: d.principal,
+          interest: d.interest,
+          booked_interest: d.bookedInterest,
+          status: d.status,
+          due_dates: d.dueDates,
+        })),
+        excluded: b.excluded.map((e) => e.name),
+        tree,
+      });
     }
   );
 
@@ -381,23 +501,37 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
       // Stream D Phase 4: c.name dropped — read c.name_ct only and decrypt
       // post-query. GROUP BY c.id + c.name_ct keeps encrypted-only rows
       // distinct without depending on the dropped column.
-      const rawRows = await q(db, sql`
+      // GH #518: one slice per (period, category, currency, reporting
+      // currency), converted by `mergeFlowSlices` (the web Reports rule).
+      // Never SUM(amount) across currencies under one label.
+      const rateMap = await getRateMap(reporting, userId);
+      const sliceRows = await q(db, sql`
         SELECT ${truncExpr} AS period, c.id AS category_id,
                c.name_ct AS category_ct,
-               c."group" AS category_group, SUM(t.amount) AS total
-        FROM transactions t
+               c."group" AS category_group,
+               t.currency, t.reporting_currency,
+               SUM(t.amount) AS total_amount,
+               ${FLOW_REPORTING_TOTAL} AS total_reporting
+        FROM transaction_category_flows t
         LEFT JOIN categories c ON t.category_id = c.id
         WHERE t.user_id = ${userId} AND t.date >= ${startDate} AND c.type = 'E'
-        GROUP BY ${truncExpr}, c.id, c.name_ct, c."group"
-        ORDER BY period, total
-      `);
-      const rows = rawRows.map((r) => {
-        const { category_ct, ...rest } = r;
-        return {
-          ...rest,
-          category: category_ct && dek ? decryptField(dek, category_ct) : null,
-        };
-      });
+        GROUP BY ${truncExpr}, c.id, c.name_ct, c."group", t.currency, t.reporting_currency
+      `) as Array<FlowSlice & { period: string; category_id: number | null; category_ct: string | null; category_group: string | null }>;
+      const rows = mergeFlowSlices(
+        sliceRows,
+        (r) => `${r.period}|${r.category_id ?? ""}`,
+        reporting,
+        rateMap,
+      )
+        .map(({ row, total }) => ({
+          period: row.period,
+          category_id: row.category_id,
+          category_group: row.category_group,
+          total: roundMoney(total, reporting),
+          rawTotal: total,
+          category: row.category_ct && dek ? decryptField(dek, row.category_ct) : null,
+        }))
+        .sort((a, b) => (a.period < b.period ? -1 : a.period > b.period ? 1 : a.rawTotal - b.rawTotal));
 
       // FINLYNQ-269 rollups-first: lead with bounded aggregates so a context-
       // window consumer gets per-bucket totals without summing ~90 cells.
@@ -408,8 +542,8 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
         number,
         { categoryId: number | null; category: string | null; group: string | null; total: number }
       >();
-      for (const r of rows as Array<Record<string, unknown>>) {
-        const amt = Number(r.total) || 0;
+      for (const r of rows) {
+        const amt = r.rawTotal;
         const period = String(r.period);
         periodMap.set(period, (periodMap.get(period) ?? 0) + amt);
         const categoryId = r.category_id == null ? null : Number(r.category_id);
@@ -420,8 +554,8 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
         } else {
           catMap.set(key, {
             categoryId,
-            category: (r.category as string | null) ?? null,
-            group: (r.category_group as string | null) ?? null,
+            category: r.category ?? null,
+            group: r.category_group ?? null,
             total: amt,
           });
         }
@@ -442,7 +576,7 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
         totalsByPeriod,
         totalsByCategory,
         // Verbose per-(period,category) cells gated behind `detail` (FINLYNQ-269).
-        ...(detail ? { rows } : {}),
+        ...(detail ? { rows: rows.map(({ rawTotal: _raw, ...cell }) => cell) } : {}),
         reportingCurrency: reporting,
         priorMonths: lookback,
         currentMonth: currentMonthStr,
@@ -462,34 +596,42 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
       start_date: ymdDate.describe("Start date (YYYY-MM-DD)"),
       end_date: ymdDate.describe("End date (YYYY-MM-DD)"),
       reportingCurrency: z.string().optional().describe("ISO code; defaults to user's display currency."),
+      attribute_id: z.number().int().positive().optional().describe("A category attribute id (get_category_attributes): also return the totals rolled up that attribute's tree as `byAttribute` (categories the user hid from it are left out)"),
     },
-    async ({ start_date, end_date, reportingCurrency }) => {
+    async ({ start_date, end_date, reportingCurrency, attribute_id }) => {
       const reporting = await resolveReportingCurrency(db, userId, reportingCurrency);
       // Stream D Phase 4: c.name dropped — read c.name_ct only.
-      const rawRows = await q(db, sql`
+      // GH #518: one slice per (category, currency, reporting currency),
+      // converted and merged by `mergeFlowSlices` (the web Reports rule).
+      const rateMap = await getRateMap(reporting, userId);
+      const sliceRows = await q(db, sql`
         SELECT c.id AS category_id, c.type AS category_type, c."group" AS category_group,
                c.name_ct AS category_ct,
-               SUM(t.amount) AS total, COUNT(*) AS count
-        FROM transactions t
+               t.currency, t.reporting_currency,
+               SUM(t.amount) AS total_amount,
+               ${FLOW_REPORTING_TOTAL} AS total_reporting,
+               COUNT(*) AS count
+        FROM transaction_category_flows t
         LEFT JOIN categories c ON t.category_id = c.id
         WHERE t.user_id = ${userId}
           AND t.date >= ${start_date}
           AND t.date <= ${end_date}
           AND c.type IN ('I','E')
-        GROUP BY c.id, c.type, c."group", c.name_ct
+        GROUP BY c.id, c.type, c."group", c.name_ct, t.currency, t.reporting_currency
         ORDER BY c.type, c."group"
-      `);
-      const rows = rawRows.map((r) => {
-        const { category_ct, ...rest } = r;
-        // Issue #208 — round per-row `total` (raw SUM(t.amount) leaks
-        // IEEE-754 noise) and cast `count` (PG BIGINT-as-string) to Number.
-        return {
-          ...rest,
-          total: roundMoney(Number(r.total), reporting),
-          count: Number(r.count),
-          category: category_ct && dek ? decryptField(dek, category_ct) : null,
-        };
-      });
+      `) as Array<FlowSlice & { category_id: number | null; category_type: string; category_group: string | null; category_ct: string | null }>;
+      // Issue #208 — round per-row `total` at the response boundary and cast
+      // `count` (PG BIGINT-as-string) to Number.
+      const rows = mergeFlowSlices(sliceRows, (r) => String(r.category_id ?? ""), reporting, rateMap).map(
+        ({ row, total, count }) => ({
+          category_id: row.category_id,
+          category_type: row.category_type,
+          category_group: row.category_group,
+          total: roundMoney(total, reporting),
+          count,
+          category: row.category_ct && dek ? decryptField(dek, row.category_ct) : null,
+        }),
+      );
       // Unrealized P&L: valuation G/L (asset price moves) + FX G/L (account
       // currency moves vs reporting currency) over the same period.
       const unrealized = await computeAllAccountsUnrealizedPnL(userId, {
@@ -499,8 +641,28 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
         dek,
       });
       const unrealizedTotals = summarizeUnrealizedPnL(unrealized);
+      // GH #496: the same category totals rolled up one attribute's tree.
+      let byAttribute: unknown = undefined;
+      if (attribute_id != null) {
+        const snap = await listAttributes(userId, dek);
+        const attr = snap.attributes.find((x) => x.id === attribute_id);
+        if (!attr) return err("No category attribute with that id. Call get_category_attributes to list them.");
+        const { byCategory: assigned, hidden } = assignmentsFor(snap.assignments, attr.id);
+        const nodes = buildAttributeRollup(
+          attr.values,
+          assigned,
+          rows.map((r) => ({
+            categoryId: (r as Record<string, unknown>).category_id == null ? null : Number((r as Record<string, unknown>).category_id),
+            name: r.category ?? "",
+            amount: Number(r.total),
+          })),
+          hidden,
+        );
+        byAttribute = { attributeId: attr.id, attribute: attr.name, nodes, totals: rollupTotals(nodes), hiddenCategoryIds: [...hidden] };
+      }
       return dataResponse({
         rows,
+        ...(byAttribute !== undefined ? { byAttribute } : {}),
         reportingCurrency: reporting,
         // FINLYNQ-268 (phase 4, flow axis): the statement's primary money
         // figures are cash-flow income/expense totals (SUM(transactions.amount)
@@ -940,7 +1102,7 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
                c.name_ct AS category_ct,
                COALESCE(t.currency, a.currency) AS currency,
                SUM(t.amount) AS total
-        FROM transactions t
+        FROM transaction_category_flows t
         LEFT JOIN categories c ON t.category_id = c.id
         LEFT JOIN accounts a ON a.id = t.account_id
         WHERE t.user_id = ${userId} AND t.date >= ${startDate} AND c.type = 'E'
@@ -1019,32 +1181,22 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
 
       const items: { type: string; severity: string; title: string; description: string; amount?: number }[] = [];
 
-      // Stream D Phase 4: c.name dropped — read c.name_ct only.
-      const budgetRawRows = await q(db, sql`
-        SELECT c.id AS cat_id, c.name_ct AS cat_ct, b.amount AS budget,
-               COALESCE(ABS(SUM(CASE WHEN t.date >= ${monthStart} AND t.date <= ${monthEnd} THEN t.amount ELSE 0 END)), 0) AS spent
-        FROM budgets b LEFT JOIN categories c ON b.category_id = c.id AND c.user_id = ${userId}
-        LEFT JOIN transactions t ON t.category_id = b.category_id AND t.user_id = ${userId}
-        WHERE b.month = ${month} AND b.user_id = ${userId}
-        GROUP BY c.id, c.name_ct, b.amount
-      `) as { cat_id: number; cat_ct: string | null; budget: number; spent: number }[];
-      const budgetRows: { cat: string; budget: number; spent: number }[] = budgetRawRows.map((r) => ({
-        cat: (r.cat_ct && dek ? decryptField(dek, r.cat_ct) : null) ?? "",
-        budget: r.budget,
-        spent: r.spent,
-      }));
-
-      for (const r of budgetRows) {
-        if (r.budget > 0 && Number(r.spent) > Number(r.budget)) {
-          const pct = Math.round(((Number(r.spent) - Number(r.budget)) / Number(r.budget)) * 100);
-          items.push({ type: "overspent_budget", severity: pct > 20 ? "critical" : "warning", title: `${r.cat} over budget`, description: `$${Number(r.spent).toFixed(2)} of $${Number(r.budget).toFixed(2)} (${pct}% over)`, amount: Number(r.spent) - Number(r.budget) });
-        }
+      // Overspent budgets from the month model the Budgets page uses (GH #509
+      // phase 1): group and attribute-value lines are one budget, rollover is
+      // included, debt-payment and excluded accounts are left out; amounts are
+      // in the display currency.
+      const budgetMonth = await loadBudgetMonth(userId, dek, month);
+      for (const u of spendingUnits(budgetMonth)) {
+        if (u.available <= 0.005 || u.left >= -0.005) continue;
+        const over = -u.left;
+        const pct = Math.round((over / u.available) * 100);
+        items.push({ type: "overspent_budget", severity: pct > 20 ? "critical" : "warning", title: `${u.name} over budget`, description: `${u.spent.toFixed(2)} of ${u.available.toFixed(2)} ${budgetMonth.currency} (${pct}% over)`, amount: Math.round(over * 100) / 100 });
       }
 
       // Stream D Phase 4 — plaintext name dropped; ciphertext only.
       const rawSubs = await q(db, sql`
         SELECT name_ct, amount, next_date, frequency FROM subscriptions
-        WHERE user_id = ${userId} AND status = 'active' AND next_date >= ${today} AND next_date <= ${weekAhead}
+        WHERE user_id = ${userId} AND status = 'active' AND type = 'bill' AND next_date >= ${today} AND next_date <= ${weekAhead}
       `) as { name_ct: string | null; amount: number; next_date: string; frequency: string }[];
       const subs = rawSubs.map((s) => ({
         ...s,
@@ -1115,7 +1267,7 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
         SELECT c.id AS cat_id, c.name_ct,
                COALESCE(t.currency, a.currency) AS currency,
                ABS(SUM(t.amount)) AS total
-        FROM transactions t
+        FROM transaction_category_flows t
         LEFT JOIN categories c ON t.category_id = c.id
         LEFT JOIN accounts a ON a.id = t.account_id
         WHERE t.user_id = ${userId} AND c.type = 'E' AND t.date >= ${ws} AND t.date <= ${we}
@@ -1139,7 +1291,7 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
 
       const prevRow = await q(db, sql`
         SELECT COALESCE(t.currency, a.currency) AS currency, ABS(SUM(t.amount)) AS total
-        FROM transactions t
+        FROM transaction_category_flows t
         LEFT JOIN categories c ON t.category_id = c.id
         LEFT JOIN accounts a ON a.id = t.account_id
         WHERE t.user_id = ${userId} AND c.type = 'E' AND t.date >= ${ps} AND t.date <= ${pe}
@@ -1154,7 +1306,7 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
 
       const incRow = await q(db, sql`
         SELECT COALESCE(t.currency, a.currency) AS currency, COALESCE(SUM(t.amount), 0) AS total
-        FROM transactions t
+        FROM transaction_category_flows t
         LEFT JOIN categories c ON t.category_id = c.id
         LEFT JOIN accounts a ON a.id = t.account_id
         WHERE t.user_id = ${userId} AND c.type = 'I' AND t.date >= ${ws} AND t.date <= ${we}
@@ -1170,7 +1322,7 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
       const notableRaw = await q(db, sql`
         SELECT t.date, t.payee, c.name_ct AS category_ct,
                COALESCE(t.currency, a.currency) AS currency, ABS(t.amount) AS amt
-        FROM transactions t
+        FROM transaction_category_flows t
         LEFT JOIN categories c ON t.category_id = c.id
         LEFT JOIN accounts a ON a.id = t.account_id
         WHERE t.user_id = ${userId} AND c.type = 'E' AND t.date >= ${ws} AND t.date <= ${we}
@@ -1483,7 +1635,7 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
     "finlynq_help",
     "Discover available Finlynq tools, schema, and usage examples. Finlynq is a personal-finance TRACKING app: every write tool records a bookkeeping entry in the user's own database and never connects to a bank or brokerage or moves real money. Full docs: https://finlynq.com/mcp-guide",
     {
-      topic: z.enum(["tools", "schema", "examples", "write", "portfolio", "loans", "reconcile", "modes", "safety", "valuation"]).optional().describe("Help topic (default: tools). `loans` documents how to record a loan payment, its interest, and a loan's own schedule. `modes` documents every multi-mode tool's modes with an example each; `safety` documents the destructive-tool two-step (confirmation tokens) + echo guards; `valuation` documents the uniform `basis` field on every money-bearing response + each tool's default basis."),
+      topic: z.enum(["tools", "schema", "examples", "write", "modes", "safety", "valuation", ...GUIDE_MODULE_IDS] as [string, ...string[]]).optional().describe("Help topic (default: tools). Workflow guides (" + GUIDE_MODULE_IDS.join(", ") + ") return Markdown, the same text get_guidance(module) returns. `modes` documents every multi-mode tool's modes with an example each; `safety` documents the destructive-tool two-step (confirmation tokens) + echo guards; `valuation` documents the uniform `basis` field on every money-bearing response + each tool's default basis."),
       tool_name: z.string().optional().describe("Get help for a specific tool"),
     },
     async ({ topic, tool_name }) => {
@@ -1533,8 +1685,10 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
 
       if (t === "tools") {
         return dataResponse({
-          read_tools: ["get_account_balances", "search_transactions", "get_budget_summary", "get_spending_trends", "get_income_statement", "get_net_worth", "get_categories", "get_recurring_transactions", "get_financial_health_score", "get_spending_anomalies", "get_spotlight_items", "get_weekly_recap", "get_cash_flow_forecast"],
-          write_tools: ["manage_transactions (op: record | update | delete; record takes one row OR transactions[])", "manage_transfers (op: record | update | delete)", "manage_splits (op: list | add | update | delete | replace)", "manage_budgets (op: set | delete)", "manage_accounts (op: add | update | delete | set_mode)", "manage_goals (op: add | update | delete | list)", "manage_categories (op: create | rename | merge | delete)", "manage_rules (op: create | update | delete | list | reorder)", "manage_subscriptions (op: add | update | delete | list)", "manage_loans (op: add | update | delete | list | post_interest | set_schedule | set_interest | reset_schedule)", "manage_fx_overrides (op: set | delete | list)", "add_snapshot", "apply_rules_to_uncategorized"],
+          guides: GUIDE_MODULES.map(guideModuleSummary),
+          guides_note: "Workflow guides: finlynq_help(topic=<id>) or get_guidance(module=<id>). get_guidance() with no arguments also lists the user's own notes.",
+          read_tools: ["get_account_balances", "search_transactions", "get_budget_summary", "get_spending_trends", "get_income_statement", "get_net_worth", "get_categories", "get_recurring_transactions", "get_financial_health_score", "get_spending_anomalies", "get_spotlight_items", "get_weekly_recap", "get_cash_flow_forecast", "get_saved_views", "get_category_attributes"],
+          write_tools: ["manage_transactions (op: record | update | delete; record takes one row OR transactions[])", "manage_transfers (op: record | update | delete)", "manage_splits (op: list | add | update | delete | replace)", "manage_budgets (op: set | delete | fill | settings | carryover | rules | add_rule | update_rule | delete_rule | adjust)", "manage_accounts (op: add | update | delete | set_mode)", "manage_goals (op: add | update | delete | list)", "manage_categories (op: create | rename | merge | delete)", "manage_category_attributes (op: create_attribute | rename_attribute | delete_attribute | add_value | update_value | delete_value | assign)", "manage_rules (op: create | update | delete | list | reorder)", "manage_subscriptions (op: add | update | delete | list)", "manage_loans (op: add | update | delete | list | post_interest | set_schedule | set_interest | set_payment | reset_schedule)", "manage_fx_overrides (op: set | delete | list)", "apply_rules_to_uncategorized"],
           portfolio_tools: ["get_portfolio_analysis", "get_portfolio_performance", "analyze_holding", "trace_holding_quantity", "get_investment_insights"],
           portfolio_write_tools: ["portfolio_record_entry (entry_type: buy | sell | swap | transfer | income_expense | fx_conversion | deposit | withdrawal)", "manage_holdings (op: add | update | delete)", "manage_lots (op: status | set_mode | list | reassign | rebuild)"],
           reconcile_tools: ["get_reconciliation_summary", "reconcile (op: suggest | accept | unlink | materialize | apply_rules)", "manage_statement_import (op: upload | list | get | list_rows | update_row | link_transfer_pair | approve | send_to_bank_ledger | apply_rules | reject)", "manage_bank_ledger (op: list_anchors | upsert_anchor | find_duplicates | delete_row)"],
@@ -1548,7 +1702,7 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
           primary_add: "manage_transactions(op='record', amount, payee, account) — one row; account required, fuzzy matching on account/category names",
           bulk_add: "manage_transactions(op='record', transactions=[{amount, payee, date, account}, ...]) — array; account required per item",
           edits: ["manage_transactions(op='update', id, ...fields)", "manage_transactions(op='delete', id)"],
-          budget: ["manage_budgets(op='set', category, month, amount)", "manage_budgets(op='delete', category, month)"],
+          budget: ["manage_budgets(op='set', category, month, amount)", "manage_budgets(op='delete', category, month)", "manage_budgets(op='add_rule', category, amount, start_month, end_month?, increase?) — fills this month and later", "manage_budgets(op='rules', category) — a line's rules + next 12 months", "manage_budgets(op='adjust', category, month, adjustment | only_this_amount)"],
           accounts: ["manage_accounts(op='add', name, type)", "manage_accounts(op='update', account, ...)", "manage_accounts(op='delete', account)", "manage_accounts(op='set_mode', accountId, mode)"],
           goals: ["manage_goals(op='add', name, type, target_amount)", "manage_goals(op='update', goal, ...)", "manage_goals(op='delete', goal)", "manage_goals(op='list')"],
           categories: ["manage_categories(op='create', name, type)", "manage_categories(op='rename', id|name, new_name) — pure metadata; a duplicate name is refused", "manage_categories(op='merge', source, target, confirmation_token) — TWO-STEP: omit the token to preview per-type dependent counts + get one, then re-call to atomically repoint EVERY dependent (transactions/splits/rules/subscriptions/budgets/…) into target and delete source", "manage_categories(op='delete', id, confirmation_token) — omit the token to preview FK counts + get one", "manage_rules(op='create', match_payee, assign_category)"],
@@ -1594,45 +1748,16 @@ export function registerReadsTools(server: McpServer, ctx: PgToolContext) {
         });
       }
 
-      if (t === "portfolio") {
+      // FINLYNQ-219: workflow topics are guide modules (src/lib/guides), shared
+      // with get_guidance and Settings → AI guidance. Add a module there and it
+      // appears here with no change to this tool.
+      const guide = findGuideModule(t);
+      if (guide) {
         return dataResponse({
-          read_tools: ["get_portfolio_analysis", "get_portfolio_performance", "analyze_holding", "trace_holding_quantity", "get_investment_insights"],
-          write_tools: ["portfolio_record_entry (entry_type: buy | sell | swap | transfer | income_expense | fx_conversion | deposit | withdrawal)", "manage_holdings (op: add | update | delete)"],
-          modes: "get_investment_insights supports mode: 'patterns' (default) | 'rebalancing' (needs targets) | 'benchmark' (needs benchmark)",
-          note_on_writes: "Investment activity MUST go through portfolio_record_entry (manage_transactions/manage_transfers reject investment accounts). Buys/sells need an existing cash sleeve in the trade currency — manage_holdings(op='add') a 'Cash' holding for that currency first if missing. (v4.1 CLEAN BREAK: the old portfolio_buy/sell/… hidden aliases were REMOVED — use portfolio_record_entry entry_types.)", // lint-allow-retired: names the retired aliases as history, not a remedy
-          disclaimer: PORTFOLIO_DISCLAIMER,
-          note: "All portfolio read tools return a disclaimer field. Not financial advice.",
-        });
-      }
-
-      if (t === "loans") {
-        return dataResponse({
-          read_tools: ["manage_loans (op: list)", "get_loan_amortization", "get_debt_payoff_plan"],
-          write_tools: ["manage_loans (op: add | update | delete | post_interest | set_schedule | set_interest | reset_schedule)"],
-          recording_a_payment: "A loan payment is ONE plain transfer into the loan's linked account (manage_transfers). Never split it into principal and interest.",
-          recording_interest: "Interest is a SEPARATE expense on the loan's linked account. manage_loans(op:'post_interest', loan_id) books the oldest due period at the schedule's figure (pass `amount` when the lender charged something else), or record it yourself with manage_transactions on that account in the loan's interest category. It adds to what is owed, the payment takes the full amount off, and the balance falls by the principal only.",
-          what_counts_as_booked: "Any transaction on the linked account in the loan's interest category counts, however it was entered, and is matched to the nearest payment date. post_interest refuses a period that already has interest.",
-          schedule: "A schedule is calculated from principal/rate/term or payment unless the loan has its own. set_interest overrides the interest of single calculated rows. set_schedule supplies complete rows {date, payment, interest} that replace the calculation (merge:true to change a few). reset_schedule goes back to calculated. get_loan_amortization returns the rows in effect and `scheduleMode`.",
-          interest_check: "get_loan_amortization returns `interestCheck` once interest is booked: whether the lender charged more or less than the schedule, plus a suggested rate when the difference is steady. It is judged on the most recent booked payments ONLY, because an extra payment or a change of terms shifts every later period. Always tell the user the `window` it covers.",
-        });
-      }
-
-      if (t === "reconcile") {
-        // The AI-native reconciliation runbook: file-in-chat → staged →
-        // bucketed match → batched commit → balance anchor, over the 3 folded
-        // union tools (reconcile / manage_statement_import / manage_bank_ledger)
-        // + the standalone get_reconciliation_summary. All default-ON.
-        return dataResponse({
-          read_tools: ["get_reconciliation_summary", "reconcile(op='suggest')", "manage_bank_ledger(op='find_duplicates')", "manage_bank_ledger(op='list_anchors')"],
-          write_tools: ["manage_statement_import(op='upload')", "manage_statement_import(op='send_to_bank_ledger')", "manage_bank_ledger(op='delete_row')", "manage_bank_ledger(op='upsert_anchor')", "reconcile(op='materialize')", "reconcile(op='unlink')", "manage_accounts(op='set_mode')", "manage_statement_import(op='apply_rules')"],
-          bulk_tools: ["reconcile(op='accept', pairs[])", "reconcile(op='apply_rules')"],
-          discover: "get_reconciliation_summary is in the DEFAULT profile — call it first (portfolio-wide { totals, accounts }). The whole reconcile/import cohort is default-ON in every session now — no scope or setting to grant.",
-          phase_1_ingest: "Parse the CSV/OFX/QFX/PDF the user dropped INTO chat yourself — normalize to {date, payee, amount, balance?}, detect the sign convention + date format, extract the closing balance + statement period. Then make ONE manage_statement_import(op='upload', fileContent[base64], fileName, accountId) call (NOT per-row staging). It returns a real staged_imports.id. IDEMPOTENT by content hash: re-sending the SAME bytes while a pending import exists returns { stagedImportId, duplicateOf } and stages nothing — so a retry never double-stages.",
-          phase_2_stage_dedup: "BEFORE matching, run manage_bank_ledger(op='find_duplicates', accountId) to catch month-boundary overlap with prior statements (distinct ids for one event). Duplicates are FLAGGED (report 'n already in ledger, skipped'), never silently dropped; manage_bank_ledger(op='delete_row', bankTransactionId, dryRun:true→false) removes an extra, keeping canonicalId (oldest).",
-          phase_3_match_buckets: "reconcile(op='suggest', accountId) leads with buckets: EXACT (amount delta 0 + date ±3d) → batch-approve material; FUZZY (looser amount/date) → a compact confirm/reject list for the USER — NEVER auto-commit; NO-MATCH (= bankOnly ids) → candidate NEW transactions: reconcile(op='apply_rules') for known payees, suggest_transaction_details for novel ones, and for a RECURRING novel payee propose a persistent rule via test_rule (dry-run) before creating it.",
-          phase_4_commit_batched: "Commit in BATCHES, one confirmation token per batch — never per row. manage_statement_import(op='send_to_bank_ledger', stagedImportId) promotes the pending import into bank_transactions ONLY (no `transactions`; use op='approve' only for a first import of a brand-new account). reconcile(op='accept', pairs[]) links the exact bucket's tx↔bank pairs in ONE call (positional results; partial commit). reconcile(op='apply_rules', bankRowIds) is a two-step: preview → confirmationToken → resend token + autoMaterialize:true (ONE token for the whole batch). A 200-row statement = ~3 token round-trips, not 200.",
-          phase_5_anchor_verify: "manage_bank_ledger(op='upsert_anchor', accountId, date, amount, currency) with the statement's closing balance/date, then re-run get_reconciliation_summary — the account's balanceDelta MUST read 0. A nonzero delta means you're not done: drill in with reconcile(op='suggest') and NAME the explaining rows (pending txns, fees). Final report to the user: 'n matched / n created / n dup-skipped / m flagged / delta=<x>'.",
-          note: "All reconcile ops are HTTP-only and need an unlocked DEK. manage_statement_import(op='upload') stages a real staged_imports.id; an unrecognised/unparseable file returns detectedFormat:'unrecognised' and creates nothing. op='send_to_bank_ledger' writes ONLY bank_transactions; op='approve' is the one that CREATES ledger transactions (first-import only). The FUZZY bucket is never auto-committed — always route it through the user.",
+          topic: guide.id,
+          title: guide.title,
+          markdown: guide.markdown,
+          ...(guide.id === "portfolio" ? { disclaimer: PORTFOLIO_DISCLAIMER } : {}),
         });
       }
 

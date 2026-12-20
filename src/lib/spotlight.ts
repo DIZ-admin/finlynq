@@ -16,10 +16,20 @@ import { unrecordedBankRowSql } from "@/lib/reconcile/unrecorded-rows";
 import { getReconcileHiddenAccountIds } from "@/lib/reconcile/hidden-accounts";
 import { advanceStaleSubscriptionDatesSafe } from "@/lib/subscriptions/advance-next-dates";
 import { assessAllLoansInterest, assessmentWindowNote } from "@/lib/loans/interest-check";
+import { loadBudgetMonth } from "@/lib/budgets/load-month";
+import { spendingUnits } from "@/lib/budgets/month-units";
 
-const { accounts, categories, transactions, budgets, goals, subscriptions } = schema;
+const { accounts, categories, transactions, goals, subscriptions } = schema;
+/** Category-level money flows: split rows count under their own category. */
+const flows = schema.transactionCategoryFlows;
 
 export type SpotlightSeverity = "critical" | "warning" | "info";
+
+export type SpotlightText = {
+  key: string;
+  values?: Record<string, string | number>;
+  money?: Record<string, number>;
+};
 
 export type SpotlightItem = {
   id: string;
@@ -28,6 +38,14 @@ export type SpotlightItem = {
   title: string;
   description: string;
   actionUrl: string;
+  /**
+   * The same title and description as message keys under
+   * `dashboard.actionCenter.items` (messages/en.json), so a non-English UI can
+   * render them translated. `values` are plain ICU arguments; `money` values
+   * are amounts in `currency` that the client formats. `title`/`description`
+   * stay the English text (English UI, and the API's existing shape).
+   */
+  text?: { title: SpotlightText; description: SpotlightText };
   amount?: number;
   /**
    * Currency of `amount` AND of every figure inside `description`, so the card
@@ -60,78 +78,40 @@ function daysFromNow(dateStr: string): number {
 
 // 1. Overspent budgets
 //
-// FINLYNQ-123 — spend is grouped BY CURRENCY and each slice converted before
-// summing. It used to be one `SUM(transactions.amount)` across every currency
-// the category was billed in, compared against a budget in a possibly different
-// currency and then printed with a bare "$" — a meaningless number under a
-// confident label. Mirrors the conversion `/api/budgets` already does.
+// Read from the month model (GH #509 phase 1), the same numbers the Budgets
+// page shows: group and attribute-value lines count as one unit, rollover is
+// included, and accounts set to count as debt payments or not at all are left
+// out. Amounts are already in the display currency (FINLYNQ-123).
 async function getOverspentBudgets(
   userId: string,
   dek: Buffer | null,
   fx: RateCtx,
 ): Promise<SpotlightItem[]> {
   const month = currentMonth();
-  const [y, m] = month.split("-").map(Number);
-  const startDate = `${month}-01`;
-  const endDate = `${month}-${new Date(y, m, 0).getDate()}`;
-
-  const rows = await db
-    .select({
-      budgetId: budgets.id,
-      categoryNameCt: categories.nameCt,
-      budgetAmount: budgets.amount,
-      budgetCurrency: budgets.currency,
-      txCurrency: transactions.currency,
-      spent: sql<number>`COALESCE(ABS(SUM(CASE WHEN ${transactions.date} >= ${startDate} AND ${transactions.date} <= ${endDate} THEN ${transactions.amount} ELSE 0 END)), 0)`,
-    })
-    .from(budgets)
-    .leftJoin(categories, eq(budgets.categoryId, categories.id))
-    .leftJoin(transactions, eq(transactions.categoryId, budgets.categoryId))
-    .where(and(eq(budgets.month, month), eq(budgets.userId, userId)))
-    .groupBy(
-      budgets.id,
-      categories.nameCt,
-      budgets.amount,
-      budgets.currency,
-      transactions.currency,
-    )
-    .all();
-
-  // Fold the per-currency slices back into one budget row, in display currency.
-  type Agg = { nameCt: string | null; budgetAmount: number; spent: number };
-  const byBudget = new Map<number, Agg>();
-  for (const row of rows) {
-    const agg = byBudget.get(row.budgetId) ?? {
-      nameCt: row.categoryNameCt,
-      budgetAmount: convertWithRateMap(
-        row.budgetAmount,
-        row.budgetCurrency ?? fx.displayCurrency,
-        fx.rateMap,
-      ),
-      spent: 0,
-    };
-    agg.spent += Math.abs(
-      convertWithRateMap(row.spent, row.txCurrency ?? fx.displayCurrency, fx.rateMap),
-    );
-    byBudget.set(row.budgetId, agg);
-  }
-
+  const budgetMonth = await loadBudgetMonth(userId, dek, month, fx.displayCurrency);
   const items: SpotlightItem[] = [];
-  for (const [budgetId, agg] of byBudget) {
-    if (agg.budgetAmount > 0 && agg.spent > agg.budgetAmount) {
-      const pctOver = Math.round(((agg.spent - agg.budgetAmount) / agg.budgetAmount) * 100);
-      const categoryName = decryptName(agg.nameCt, dek, null);
-      items.push({
-        id: `overspent-${budgetId}`,
-        type: "overspent_budget",
-        severity: pctOver > 20 ? "critical" : "warning",
-        title: `${categoryName ?? "Unknown"} over budget`,
-        description: `Spent ${formatCurrency(agg.spent, fx.displayCurrency)} of ${formatCurrency(agg.budgetAmount, fx.displayCurrency)} budget (${pctOver}% over)`,
-        actionUrl: "/budgets",
-        amount: agg.spent - agg.budgetAmount,
-        currency: fx.displayCurrency,
-      });
-    }
+  for (const u of spendingUnits(budgetMonth)) {
+    if (u.available <= 0.005 || u.left >= -0.005) continue;
+    const over = -u.left;
+    const pctOver = Math.round((over / u.available) * 100);
+    items.push({
+      id: `overspent-${u.key}`,
+      type: "overspent_budget",
+      severity: pctOver > 20 ? "critical" : "warning",
+      title: `${u.name || "Unknown"} over budget`,
+      description: `Spent ${formatCurrency(u.spent, budgetMonth.currency)} of ${formatCurrency(u.available, budgetMonth.currency)} budget (${pctOver}% over)`,
+      actionUrl: `/budgets?month=${month}`,
+      text: {
+        title: { key: "overspent.title", values: { name: u.name || "" } },
+        description: {
+          key: "overspent.description",
+          values: { pct: pctOver },
+          money: { spent: u.spent, budget: u.available },
+        },
+      },
+      amount: over,
+      currency: budgetMonth.currency,
+    });
   }
   return items;
 }
@@ -158,6 +138,8 @@ async function getUpcomingLargeBills(
       and(
         eq(subscriptions.userId, userId),
         eq(subscriptions.status, "active"),
+        // Feedback #36: recurring income is money in, not a bill to act on.
+        eq(subscriptions.type, "bill"),
         gte(subscriptions.nextDate, todayStr),
         lte(subscriptions.nextDate, weekAhead)
       )
@@ -179,6 +161,14 @@ async function getUpcomingLargeBills(
         title: `${subName} due${days <= 1 ? " tomorrow" : ` in ${days} days`}`,
         description: `${formatCurrency(amount, fx.displayCurrency)} ${sub.frequency} payment`,
         actionUrl: "/subscriptions",
+        text: {
+          title: { key: "largeBill.title", values: { name: subName, days: Math.max(days, 1) } },
+          description: {
+            key: "largeBill.description",
+            values: { frequency: sub.frequency ?? "" },
+            money: { amount },
+          },
+        },
         amount,
         currency: fx.displayCurrency,
       });
@@ -251,6 +241,14 @@ async function getGoalDeadlines(
         title: `"${goalName}" deadline in ${days} days`,
         description: `${Math.round(pct)}% funded — need ${formatCurrency(target - current, fx.displayCurrency)} more`,
         actionUrl: "/goals",
+        text: {
+          title: { key: "goalDeadline.title", values: { name: goalName, days } },
+          description: {
+            key: "goalDeadline.description",
+            values: { pct: Math.round(pct) },
+            money: { need: target - current },
+          },
+        },
         amount: target - current,
         currency: fx.displayCurrency,
       });
@@ -284,39 +282,39 @@ async function getSpendingAnomalies(
     .select({
       categoryId: categories.id,
       categoryNameCt: categories.nameCt,
-      currency: transactions.currency,
-      total: sql<number>`ABS(SUM(${transactions.amount}))`,
+      currency: flows.currency,
+      total: sql<number>`ABS(SUM(${flows.amount}))`,
     })
-    .from(transactions)
-    .leftJoin(categories, eq(transactions.categoryId, categories.id))
+    .from(flows)
+    .leftJoin(categories, eq(flows.categoryId, categories.id))
     .where(
       and(
-        eq(transactions.userId, userId),
-        gte(transactions.date, startDate),
-        lte(transactions.date, endDate),
+        eq(flows.userId, userId),
+        gte(flows.date, startDate),
+        lte(flows.date, endDate),
         eq(categories.type, "E")
       )
     )
-    .groupBy(categories.id, categories.nameCt, transactions.currency)
+    .groupBy(categories.id, categories.nameCt, flows.currency)
     .all();
 
   const prevSpend = await db
     .select({
       categoryId: categories.id,
-      currency: transactions.currency,
-      avgTotal: sql<number>`ABS(SUM(${transactions.amount})) / 3.0`,
+      currency: flows.currency,
+      avgTotal: sql<number>`ABS(SUM(${flows.amount})) / 3.0`,
     })
-    .from(transactions)
-    .leftJoin(categories, eq(transactions.categoryId, categories.id))
+    .from(flows)
+    .leftJoin(categories, eq(flows.categoryId, categories.id))
     .where(
       and(
-        eq(transactions.userId, userId),
-        gte(transactions.date, prevStart),
-        lte(transactions.date, prevEnd),
+        eq(flows.userId, userId),
+        gte(flows.date, prevStart),
+        lte(flows.date, prevEnd),
         eq(categories.type, "E")
       )
     )
-    .groupBy(categories.id, transactions.currency)
+    .groupBy(categories.id, flows.currency)
     .all();
 
   const convert = (amount: number, currency: string | null) =>
@@ -351,6 +349,14 @@ async function getSpendingAnomalies(
         title: `${categoryName ?? "Unknown"} spending spike`,
         description: `${formatCurrency(agg.total, fx.displayCurrency)} this month vs ${formatCurrency(avg, fx.displayCurrency)} avg (+${Math.round(pctAbove)}%)`,
         actionUrl: "/transactions",
+        text: {
+          title: { key: "anomaly.title", values: { name: categoryName ?? "" } },
+          description: {
+            key: "anomaly.description",
+            values: { pct: Math.round(pctAbove) },
+            money: { total: agg.total, avg },
+          },
+        },
         amount: agg.total - avg,
         currency: fx.displayCurrency,
       });
@@ -387,19 +393,22 @@ async function getUncategorizedTransactions(
   const startDate = `${month}-01`;
   const endDate = `${month}-${new Date(y, m, 0).getDate()}`;
 
+  // A split transaction is uncategorized only if part of it still is: count
+  // distinct transactions with an uncategorized flow row (split rows count
+  // under their own category; see transaction_category_flows).
   const result = await db
-    .select({ count: sql<number>`COUNT(*)` })
-    .from(transactions)
+    .select({ count: sql<number>`COUNT(DISTINCT ${flows.id})` })
+    .from(flows)
     .where(
       and(
-        eq(transactions.userId, userId),
-        gte(transactions.date, startDate),
-        lte(transactions.date, endDate),
-        sql`${transactions.categoryId} IS NULL`,
-        sql`${transactions.portfolioHoldingId} IS NULL`,
-        sql`${transactions.linkId} IS NULL`,
-        sql`${transactions.tradeLinkId} IS NULL`,
-        sql`${transactions.swapLinkId} IS NULL`,
+        eq(flows.userId, userId),
+        gte(flows.date, startDate),
+        lte(flows.date, endDate),
+        sql`${flows.categoryId} IS NULL`,
+        sql`${flows.portfolioHoldingId} IS NULL`,
+        sql`${flows.linkId} IS NULL`,
+        sql`${flows.tradeLinkId} IS NULL`,
+        sql`${flows.swapLinkId} IS NULL`,
       )
     )
     .get();
@@ -413,6 +422,10 @@ async function getUncategorizedTransactions(
         severity: count > 10 ? "warning" : "info",
         title: `${count} uncategorized transaction${count > 1 ? "s" : ""}`,
         description: "Categorize them for better budget tracking",
+        text: {
+          title: { key: "uncategorized.title", values: { count } },
+          description: { key: "uncategorized.description" },
+        },
         // Scope the drill-through to the month the count covers, via the
         // single-source helper (FINLYNQ-130) rather than a hand-rolled query
         // string. The transactions filter chain has no "uncategorized"
@@ -463,6 +476,10 @@ async function getLowBalances(userId: string, dek: Buffer | null, fx: RateCtx): 
         title: `${accountName || "Account"} balance is low`,
         description: `Current balance: ${formatCurrency(balance, fx.displayCurrency)}`,
         actionUrl: "/accounts",
+        text: {
+          title: { key: "lowBalance.title", values: { name: accountName } },
+          description: { key: "lowBalance.description", money: { balance } },
+        },
         amount: balance,
         currency: fx.displayCurrency,
       });
@@ -493,6 +510,8 @@ async function getUpcomingSubscriptions(
       and(
         eq(subscriptions.userId, userId),
         eq(subscriptions.status, "active"),
+        // Feedback #36: recurring income is money in, not a bill to act on.
+        eq(subscriptions.type, "bill"),
         gte(subscriptions.nextDate, todayStr),
         lte(subscriptions.nextDate, weekAhead)
       )
@@ -517,6 +536,14 @@ async function getUpcomingSubscriptions(
         title: `${subName} renewing${days <= 1 ? " tomorrow" : ` in ${days} days`}`,
         description: `${formatCurrency(amount, fx.displayCurrency)} ${s.frequency}`,
         actionUrl: "/subscriptions",
+        text: {
+          title: { key: "renewal.title", values: { name: subName, days: Math.max(days, 1) } },
+          description: {
+            key: "renewal.description",
+            values: { frequency: s.frequency ?? "" },
+            money: { amount },
+          },
+        },
         amount,
         currency: fx.displayCurrency,
       };
@@ -615,6 +642,10 @@ async function getUnrecordedBankRows(
       severity: count >= 10 ? "warning" : "info",
       title: `${count} imported row${count > 1 ? "s" : ""} awaiting recording`,
       description: `${accountName || "Account"} · ${formatCurrency(total, fx.displayCurrency)} imported but not yet recorded as transactions`,
+      text: {
+        title: { key: "unrecorded.title", values: { count } },
+        description: { key: "unrecorded.description", values: { name: accountName }, money: { total } },
+      },
       // Deep-links to the tab that actually LISTS these rows, which depends on
       // the account's pipeline mode — /import shows a different tab set per
       // lens and silently snaps an out-of-set `?tab=` back to the lens default,

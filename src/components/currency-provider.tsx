@@ -21,11 +21,15 @@
  */
 
 import { createContext, useContext, useEffect, useState, useCallback, ReactNode } from "react";
+import { useTranslations } from "next-intl";
 
 type CurrencyContextValue = {
   displayCurrency: string;
   setDisplayCurrency: (code: string) => Promise<void>;
   isLoading: boolean;
+  /** View preference: show every FX rate as its inverse ("1 USD = 18,039 IDR"). */
+  fxRatesInverted: boolean;
+  setFxRatesInverted: (inverted: boolean) => Promise<void>;
 };
 
 const CurrencyContext = createContext<CurrencyContextValue | null>(null);
@@ -38,6 +42,8 @@ const DEFAULT_CURRENCY = "USD";
 export function CurrencyProvider({ children }: { children: ReactNode }) {
   const [displayCurrency, setDisplayCurrencyState] = useState(DEFAULT_CURRENCY);
   const [isLoading, setIsLoading] = useState(true);
+  const [fxRatesInverted, setFxRatesInvertedState] = useState(false);
+  const t = useTranslations("shell.currency");
 
   useEffect(() => {
     let cancelled = false;
@@ -48,6 +54,7 @@ export function CurrencyProvider({ children }: { children: ReactNode }) {
         if (typeof data.displayCurrency === "string" && data.displayCurrency.length === 3) {
           setDisplayCurrencyState(data.displayCurrency);
         }
+        if (typeof data.fxRatesInverted === "boolean") setFxRatesInvertedState(data.fxRatesInverted);
       })
       .catch(() => {})
       .finally(() => {
@@ -71,16 +78,34 @@ export function CurrencyProvider({ children }: { children: ReactNode }) {
       if (!res.ok) {
         setDisplayCurrencyState(previous); // rollback
         const body = await res.json().catch(() => null);
-        throw new Error(body?.error ?? `Failed to update display currency (HTTP ${res.status})`);
+        throw new Error(body?.error ?? t("updateFailed", { status: String(res.status) }));
       }
     } catch (err) {
       setDisplayCurrencyState(previous);
       throw err;
     }
-  }, [displayCurrency]);
+  }, [displayCurrency, t]);
+
+  const setFxRatesInverted = useCallback(async (inverted: boolean) => {
+    const previous = fxRatesInverted;
+    setFxRatesInvertedState(inverted); // optimistic
+    try {
+      const res = await fetch("/api/settings/fx-rate-view", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ inverted }),
+      });
+      if (!res.ok) throw new Error(t("rateViewFailed", { status: String(res.status) }));
+    } catch (err) {
+      setFxRatesInvertedState(previous);
+      throw err;
+    }
+  }, [fxRatesInverted, t]);
 
   return (
-    <CurrencyContext.Provider value={{ displayCurrency, setDisplayCurrency, isLoading }}>
+    <CurrencyContext.Provider
+      value={{ displayCurrency, setDisplayCurrency, isLoading, fxRatesInverted, setFxRatesInverted }}
+    >
       {children}
     </CurrencyContext.Provider>
   );
@@ -98,7 +123,23 @@ export function useDisplayCurrency(): CurrencyContextValue {
         throw new Error("useDisplayCurrency called outside CurrencyProvider");
       },
       isLoading: false,
+      fxRatesInverted: false,
+      setFxRatesInverted: async () => {
+        throw new Error("setFxRatesInverted called outside CurrencyProvider");
+      },
     };
   }
   return ctx;
+}
+
+/**
+ * The "show FX rates inverted" view preference. Pair it with `formatFxRate`
+ * (lib/fx/rate-view.ts) wherever a rate is printed.
+ */
+export function useFxRatesInverted(): {
+  inverted: boolean;
+  setInverted: (inverted: boolean) => Promise<void>;
+} {
+  const { fxRatesInverted, setFxRatesInverted } = useDisplayCurrency();
+  return { inverted: fxRatesInverted, setInverted: setFxRatesInverted };
 }

@@ -38,7 +38,8 @@
  * No writes; no MCP cache invalidations.
  */
 
-import { and, desc, eq, gte, inArray, lte } from "drizzle-orm";
+import { setBankRowsAside } from "./set-aside-bank-rows";
+import { and, desc, eq, gte, inArray, isNull, lte } from "drizzle-orm";
 import { db, schema } from "@/db";
 import { round2 } from "@/lib/utils/number";
 import { encryptField, tryDecryptField } from "@/lib/crypto/envelope";
@@ -442,6 +443,7 @@ export async function computeReconcileForAccount(
         ticker: b.tickerPlain,
         securityName: b.securityNamePlain,
         quantity: b.quantity,
+        merchantCategoryCode: b.merchantCategoryCode ?? null,
       },
       activeRules,
     );
@@ -918,9 +920,9 @@ function roundDelta(d: number): number {
 //   - Investment-account guard — refuses to materialize into an investment
 //      account (would need a `portfolio_holding_id` which this surface
 //      doesn't collect). Returns `matched: false` with a logged skip.
-//   - Sign-vs-category invariant validated BEFORE INSERT. Mismatch logs a
-//      warning and skips materialization for that row; the bank row stays
-//      in "To categorize" so the user can pick a different category.
+//   - Sign-vs-category is ADVISORY (2026-10-15, owner request): a mismatch
+//      (a refund in an expense category, a reversal in an income one) is
+//      still booked and reported as the row's `warning`, never skipped.
 //   - tx + link INSERTs share one DB transaction per bank row.
 //   - `invalidateUser(userId)` after the loop closes so MCP tx cache is
 //      fresh on the next read.
@@ -954,6 +956,14 @@ export interface ApplyRulesToBankRowsOptions {
    * thing this function does.
    */
   categorizeOnly?: boolean | ReadonlySet<string>;
+  /**
+   * GH #492 — set aside rows whose winning rule has the `skip_row` action even
+   * in planning mode (autoMaterialize=false). Used right after rows land in the
+   * bank ledger (`sendStagedRowsToBankLedger`), so a skip rule acts on every
+   * account mode, not only Auto-pilot. With autoMaterialize=true skips always
+   * apply. Setting a row aside writes nothing else and records nothing.
+   */
+  applySkipRules?: boolean;
 }
 
 export interface ApplyRulesPerRowResult {
@@ -968,6 +978,11 @@ export interface ApplyRulesPerRowResult {
    *  'transfer_dest_not_found' / 'transfer_write_failed'). Absent on clean
    *  matches. */
   skipReason?: string;
+  /** Plain-language reason to show with `skipReason`, when one is known
+   *  (GH #511: why an investment rule couldn't record the row). */
+  skipMessage?: string;
+  /** Set when the row was booked but its sign is unusual for the category. */
+  warning?: string;
   /** When skipReason='possible_ledger_duplicate', the id of the existing
    *  unlinked ledger transaction this bank row appears to duplicate. */
   duplicateOfTransactionId?: number;
@@ -1056,12 +1071,15 @@ export async function applyRulesToBankRows(
       encryptionTier: schema.bankTransactions.encryptionTier,
       importHash: schema.bankTransactions.importHash,
       fitId: schema.bankTransactions.fitId,
+      merchantCategoryCode: schema.bankTransactions.merchantCategoryCode,
     })
     .from(schema.bankTransactions)
     .where(
       and(
         eq(schema.bankTransactions.userId, userId),
         inArray(schema.bankTransactions.id, bankRowIds),
+        // GH #492 — a row set aside (skip rule / deleted) is never recorded.
+        isNull(schema.bankTransactions.ignoredAt),
       ),
     )
     .all();
@@ -1206,6 +1224,9 @@ export async function applyRulesToBankRows(
         ticker: tickerPlain,
         securityName: securityNamePlain,
         quantity: bank.quantity,
+        // GH #464 — the bank row's merchant code (merchant_category_code
+        // conditions, and the virtual `mcc:<code>` tag for older rules).
+        merchantCategoryCode: bank.merchantCategoryCode,
       },
       activeRules,
     );
@@ -1225,6 +1246,19 @@ export async function applyRulesToBankRows(
       continue;
     }
     rulesFired += 1;
+
+    // GH #492 — the winning rule says "skip this row": set it aside instead of
+    // recording it. No side effects, so the categorize-only sweep applies it
+    // too (that is how a new skip rule clears an Auto-pilot backlog).
+    if (match.actions.some((a) => a.kind === "skip_row")) {
+      if (autoMaterialize || opts?.applySkipRules) {
+        await setBankRowsAside(db, userId, [bank.id], "rule");
+        perRow.push({ bankRowId: bank.id, matched: true, skipReason: "skipped_by_rule" });
+      } else {
+        perRow.push({ bankRowId: bank.id, matched: true });
+      }
+      continue;
+    }
 
     // Apply the rule's FULL pure-action patch (set_category + set_tags +
     // rename_payee + set_entered_currency), not just the primary action — so a
@@ -1264,6 +1298,7 @@ export async function applyRulesToBankRows(
       // dek is non-null here — guarded by the autoMaterialize=>dek check.
       let firstTxId: number | undefined;
       let lastFailCode: string | undefined;
+      let lastFailMessage: string | undefined;
       let okCount = 0;
       for (const invOp of invOps) {
         const result = await materializeBankRowAsPortfolioOp({
@@ -1278,6 +1313,7 @@ export async function applyRulesToBankRows(
           if (firstTxId == null) firstTxId = result.linkedTransactionId;
         } else {
           lastFailCode = result.code;
+          lastFailMessage = result.message;
         }
       }
       if (okCount > 0) {
@@ -1288,6 +1324,7 @@ export async function applyRulesToBankRows(
           bankRowId: bank.id,
           matched: true,
           skipReason: `investment_op_${lastFailCode ?? "failed"}`,
+          skipMessage: lastFailMessage,
         });
       }
       continue;
@@ -1373,23 +1410,15 @@ export async function applyRulesToBankRows(
       continue;
     }
 
-    // Sign-vs-category invariant — same enforcement as /materialize and
-    // /approve. Mismatch logs a skip and leaves the bank row in the
-    // unlinked pool so the user can pick a different category.
+    // Sign-vs-category is a warning, not a refusal (same as /approve and
+    // /categorize): skipping left such rows stuck in "To categorize" on
+    // every sync, with nothing the rule could ever do about them.
     const violation = await validateSignVsCategoryById(
       userId,
       dek,
       categoryId,
       bank.amount,
     );
-    if (violation) {
-      perRow.push({
-        bankRowId: bank.id,
-        matched: true,
-        skipReason: "sign_category_mismatch",
-      });
-      continue;
-    }
 
     // Cross-tenant FK guard on categoryId. The rule's action was already
     // ownership-checked at rule-create time, but defensive re-check costs
@@ -1446,6 +1475,7 @@ export async function applyRulesToBankRows(
             tags: encryptField(dekForWrite, effectiveTags) ?? "",
             importHash: bank.importHash,
             fitId: bank.fitId,
+            merchantCategoryCode: bank.merchantCategoryCode,
             bankTransactionId: bank.id,
             // Auto-pilot rule-fired attribution. Allowed by the CHECK
             // constraint update in
@@ -1472,6 +1502,7 @@ export async function applyRulesToBankRows(
         bankRowId: bank.id,
         matched: true,
         transactionId: inserted,
+        ...(violation ? { warning: violation.message } : {}),
       });
     } catch (err) {
 

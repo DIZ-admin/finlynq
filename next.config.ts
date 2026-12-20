@@ -1,4 +1,9 @@
 import type { NextConfig } from "next";
+import createNextIntlPlugin from "next-intl/plugin";
+
+// next-intl without locale-prefixed routing: the locale comes from the user's
+// setting / cookie / Accept-Language (src/i18n/request.ts, docs/localization.md).
+const withNextIntl = createNextIntlPlugin("./src/i18n/request.ts");
 
 // Security headers applied to every route. CSP was shipped as Report-Only in
 // `50a1742` (2026-04-22) for a watch window; flipped to enforced on
@@ -55,6 +60,20 @@ const nextConfig: NextConfig = {
     ignoreBuildErrors: false,
   },
   serverExternalPackages: ["pg", "pdf-parse", "@napi-rs/canvas"],
+  // Keep runtime data out of the build output (2026-11-10). File tracing can't
+  // resolve the dynamic paths built from getUploadsBaseDir() (feedback
+  // attachments) or server-logger's pf-server.log, so it globbed the project
+  // root and listed every user upload under uploads/feedback/** in the route
+  // traces; the standalone step then copied real users' attachments into
+  // .next/standalone/uploads on every build. The app never reads that copy
+  // (it uses <root>/uploads, or PF_UPLOADS_DIR). Turbopack honours this key for
+  // route traces (measured on 16.2.12); the instrumentation hook's trace is not
+  // route-keyed and still lists pf-server.log. The turbopackIgnore hints in
+  // uploads-dir.ts / feedback/attachment.ts stop the glob itself.
+  // Pinned by tests/build-trace-excludes.test.ts.
+  outputFileTracingExcludes: {
+    "*": ["uploads/**", "pf-server.log"],
+  },
   // Compile .ts workspace packages directly (they ship source, not dist).
   transpilePackages: ["@finlynq/import-connectors"],
   distDir: process.env.NEXT_DIST_DIR || ".next",
@@ -96,4 +115,4 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default nextConfig;
+export default withNextIntl(nextConfig);

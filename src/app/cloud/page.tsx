@@ -5,9 +5,16 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useState, useEffect, useRef, Suspense } from "react";
 import { AnalyticsConsent } from "@/components/analytics-consent";
 import { LogoMark } from "@/components/logo-mark";
+import { ForgotPasswordForm } from "@/components/auth/forgot-password-form";
 import { isSafeNext } from "@/lib/auth/safe-redirect";
+import {
+  enableDeviceUnlock,
+  isPasskeyCancel,
+  passkeysSupported,
+  signInWithPasskey,
+} from "@/lib/auth/passkey-client";
 
-type Tab = "login" | "register";
+type Tab = "login" | "register" | "forgot";
 
 // Live availability check is debounced; this is the wait period.
 const USERNAME_CHECK_DEBOUNCE_MS = 350;
@@ -21,7 +28,11 @@ type AvailabilityState =
 function CloudAuthPageInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const initialTab = searchParams.get("tab") === "register" ? "register" : "login";
+  const tabParam = searchParams.get("tab");
+  const initialTab: Tab =
+    tabParam === "register" ? "register" : tabParam === "forgot" ? "forgot" : "login";
+  // Set by /auth/reset-password after a successful reset (GH discussion #520).
+  const resetDone = searchParams.get("reset") === "done";
   // Same-origin paths only — the raw param used to go straight into
   // router.push, so `?redirect=https://evil.example` was an open redirect.
   const redirectParam = searchParams.get("redirect");
@@ -35,6 +46,23 @@ function CloudAuthPageInner() {
   // the /try-demo route.
   const demoPrefill = searchParams.get("demo") === "1";
   const [tab, setTab] = useState<Tab>(initialTab);
+  // GH #435: a self-hosted server can turn sign-up off (ALLOW_REGISTRATION=false).
+  // Read at runtime; until it answers, the page shows sign-up as before.
+  const [registrationOpen, setRegistrationOpen] = useState(true);
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/auth/registration")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (cancelled || d?.open !== false) return;
+        setRegistrationOpen(false);
+        setTab((t) => (t === "register" ? "login" : t));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Login form: single 'identifier' field accepts username OR email.
   const [identifier, setIdentifier] = useState(
@@ -53,6 +81,15 @@ function CloudAuthPageInner() {
   const [mfaRequired, setMfaRequired] = useState(false);
   const [mfaPendingToken, setMfaPendingToken] = useState("");
   const [mfaCode, setMfaCode] = useState("");
+  const [mfaUseRecovery, setMfaUseRecovery] = useState(false);
+  // GH #501: passkey sign-in. When the passkey can't unlock the data on this
+  // browser, the password is asked once and this browser's unlock turned on.
+  const [canUsePasskey, setCanUsePasskey] = useState(false);
+  const [passkeyNotice, setPasskeyNotice] = useState("");
+  const rememberDeviceRef = useRef(false);
+  useEffect(() => {
+    setCanUsePasskey(passkeysSupported());
+  }, []);
 
   const [availability, setAvailability] = useState<AvailabilityState>({
     status: "idle",
@@ -117,10 +154,55 @@ function CloudAuthPageInner() {
         setMfaPendingToken(data.mfaPendingToken);
         return;
       }
+      await afterPasswordSignIn();
       router.push(redirectTo);
       router.refresh();
     } catch {
       setError("Something went wrong. Please try again.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  /** After a password sign-in that a passkey started, let this browser unlock next time. */
+  const afterPasswordSignIn = async () => {
+    if (!rememberDeviceRef.current) return;
+    rememberDeviceRef.current = false;
+    try {
+      await enableDeviceUnlock();
+    } catch {
+      // Not fatal: the next passkey sign-in here just asks for the password again.
+    }
+  };
+
+  const handlePasskeySignIn = async () => {
+    if (loading) return;
+    setError("");
+    setPasskeyNotice("");
+    setLoading(true);
+    try {
+      const result = await signInWithPasskey();
+      if (result.kind === "signed-in") {
+        router.push(redirectTo);
+        router.refresh();
+        return;
+      }
+      if (result.kind === "needs-password") {
+        rememberDeviceRef.current = true;
+        setIdentifier(result.identifier);
+        setPassword("");
+        setPasskeyNotice(
+          "Your passkey checked out. Enter your password once to unlock your data on this browser; after that, the passkey alone is enough here.",
+        );
+        return;
+      }
+      setError(result.message);
+    } catch (err) {
+      setError(
+        isPasskeyCancel(err)
+          ? "The passkey prompt was cancelled."
+          : "Passkey sign-in did not work. Try again, or sign in with your password.",
+      );
     } finally {
       setLoading(false);
     }
@@ -141,6 +223,7 @@ function CloudAuthPageInner() {
         setError(data.error || "Verification failed");
         return;
       }
+      await afterPasswordSignIn();
       router.push(redirectTo);
       router.refresh();
     } catch {
@@ -215,16 +298,35 @@ function CloudAuthPageInner() {
         </div>
 
         <h1 className="mb-2 text-3xl font-bold tracking-tight text-foreground">
-          {tab === "register" ? "Create your free Finlynq account" : "Welcome back"}
+          {tab === "register"
+            ? "Create your free Finlynq account"
+            : tab === "forgot"
+              ? "Reset your password"
+              : "Welcome back"}
         </h1>
         <p className="mb-8 text-muted-foreground">
           {tab === "register"
             ? "Sign up to track your money here and analyze it anywhere. Your data follows you to any device."
-            : "Sign in to your account. Your data follows you to any device."}
+            : tab === "forgot"
+              ? "Enter the email on your account and we'll send you a link to set a new password."
+              : "Sign in to your account. Your data follows you to any device."}
         </p>
         {tab === "register" && (
           <p className="mb-8 -mt-6 text-xs text-muted-foreground/80">
             Free forever. AGPL v3. Encrypted with your password.
+          </p>
+        )}
+        {!registrationOpen && initialTab === "register" && (
+          <p className="mb-6 -mt-4 rounded-lg border border-border bg-card px-4 py-3 text-sm text-muted-foreground">
+            Sign-up is turned off on this server. Ask its administrator for an account.
+          </p>
+        )}
+        {tab === "login" && resetDone && (
+          <p
+            role="status"
+            className="mb-6 -mt-4 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-4 py-3 text-sm text-foreground/90"
+          >
+            Your password was reset. Sign in with your new password to start again.
           </p>
         )}
         {tab === "login" && sessionLocked && (
@@ -240,31 +342,69 @@ function CloudAuthPageInner() {
                 Two-Factor Authentication
               </h2>
               <p className="mb-4 text-sm text-muted-foreground">
-                Enter the 6-digit code from your authenticator app.
+                {mfaUseRecovery
+                  ? "Enter one of your recovery codes. Each code works once."
+                  : "Enter the 6-digit code from your authenticator app."}
               </p>
-              <input
-                type="text"
-                inputMode="numeric"
-                pattern="[0-9]{6}"
-                maxLength={6}
-                value={mfaCode}
-                onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, ""))}
-                placeholder="000000"
-                className="w-full rounded-lg border border-border bg-background px-4 py-3 text-center text-2xl font-mono tracking-[0.5em] text-foreground placeholder:text-muted-foreground/40 focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
-                autoFocus
-              />
+              {mfaUseRecovery ? (
+                <input
+                  type="text"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  maxLength={40}
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value)}
+                  placeholder="abcd-efgh-jkmn"
+                  aria-label="Recovery code"
+                  className="w-full rounded-lg border border-border bg-background px-4 py-3 text-center text-lg font-mono text-foreground placeholder:text-muted-foreground/40 focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                  autoFocus
+                />
+              ) : (
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  pattern="[0-9]{6}"
+                  maxLength={6}
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, ""))}
+                  placeholder="000000"
+                  aria-label="Authenticator code"
+                  className="w-full rounded-lg border border-border bg-background px-4 py-3 text-center text-2xl font-mono tracking-[0.5em] text-foreground placeholder:text-muted-foreground/40 focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                  autoFocus
+                />
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setMfaUseRecovery((v) => !v);
+                  setMfaCode("");
+                  setError("");
+                }}
+                className="mt-3 text-xs text-muted-foreground underline hover:text-foreground"
+              >
+                {mfaUseRecovery ? "Use an authenticator code" : "Use a recovery code instead"}
+              </button>
             </div>
             {error && (
               <p className="text-sm text-destructive">{error}</p>
             )}
             <button
               type="submit"
-              disabled={loading || mfaCode.length !== 6}
+              disabled={loading || (mfaUseRecovery ? mfaCode.replace(/[\s-]/g, "").length !== 12 : mfaCode.length !== 6)}
               className="w-full rounded-xl bg-primary px-4 py-3 text-sm font-semibold text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
             >
               {loading ? "Verifying..." : "Verify"}
             </button>
           </form>
+        ) : tab === "forgot" ? (
+          <ForgotPasswordForm
+            onBack={() => {
+              setTab("login");
+              setError("");
+            }}
+          />
         ) : (
           <>
             {demoPrefill && tab === "login" && (
@@ -274,7 +414,8 @@ function CloudAuthPageInner() {
               </div>
             )}
 
-            {/* Tab switcher */}
+            {/* Tab switcher (hidden when this server has sign-up turned off) */}
+            {registrationOpen && (
             <div className="mb-6 flex rounded-xl border border-border bg-muted p-1">
               <button
                 onClick={() => { setTab("login"); setError(""); }}
@@ -297,6 +438,7 @@ function CloudAuthPageInner() {
                 Create Account
               </button>
             </div>
+            )}
 
             <form
               onSubmit={tab === "login" ? handleLogin : handleRegister}
@@ -396,9 +538,23 @@ function CloudAuthPageInner() {
               )}
 
               <div>
-                <label htmlFor="password" className="mb-1.5 block text-sm font-medium text-foreground">
-                  Password
-                </label>
+                <div className="mb-1.5 flex items-baseline justify-between gap-2">
+                  <label htmlFor="password" className="block text-sm font-medium text-foreground">
+                    Password
+                  </label>
+                  {tab === "login" && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab("forgot");
+                        setError("");
+                      }}
+                      className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
+                    >
+                      Forgot password?
+                    </button>
+                  )}
+                </div>
                 <input
                   id="password"
                   type="password"
@@ -428,6 +584,10 @@ function CloudAuthPageInner() {
                 </label>
               )}
 
+              {passkeyNotice && tab === "login" && (
+                <p className="text-sm text-emerald-600">{passkeyNotice}</p>
+              )}
+
               {error && (
                 <p className="text-sm text-destructive">{error}</p>
               )}
@@ -442,8 +602,20 @@ function CloudAuthPageInner() {
                   : tab === "login" ? "Sign In" : "Create Account"
                 }
               </button>
+
+              {tab === "login" && canUsePasskey && !passkeyNotice && (
+                <button
+                  type="button"
+                  onClick={() => void handlePasskeySignIn()}
+                  disabled={loading}
+                  className="w-full rounded-xl border border-border bg-background px-4 py-3 text-sm font-semibold text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+                >
+                  Sign in with a passkey
+                </button>
+              )}
             </form>
 
+            {registrationOpen && (
             <p className="mt-6 text-center text-sm text-muted-foreground">
               Just looking?{" "}
               <Link
@@ -455,6 +627,7 @@ function CloudAuthPageInner() {
               </Link>
               . No signup, resets nightly.
             </p>
+            )}
           </>
         )}
       </div>

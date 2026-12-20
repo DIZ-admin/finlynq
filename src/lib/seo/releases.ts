@@ -38,11 +38,342 @@ export type Release = {
 
 export const RELEASES: Release[] = [
   {
+    version: "3.9.0",
+    slug: "v3.9.0",
+    name: "Finlynq v3.9.0",
+    date: "2026-12-16",
+    current: true,
+    tagline:
+      "Finlynq v3.9.0 puts the app in 19 languages, including Arabic and Urdu right to left, and adds passkeys, more fonts, category attributes, budgets built on them, credit limits and payment due dates.",
+    summary: [
+      "Finlynq v3.9.0 collects everything shipped since v3.8.0. The headline is languages: the app now speaks 19 of them, and Arabic and Urdu turn the whole layout right to left.",
+      "Every language except English is in Beta. The translations were written by machine and have not been reviewed by native speakers yet, so we are asking for your help: if a phrase is wrong, tell us and we will fix it.",
+      "Finlynq is an open-source (AGPL v3) personal finance app with a first-party Model Context Protocol (MCP) server, so you can track your money in the app and analyze it from Claude, ChatGPT, Gemini, Cursor, or any MCP-compatible assistant.",
+    ],
+    sections: [
+      {
+        heading: "Languages",
+        items: [
+          "Choose your language in Settings, General, Language: English, Arabic, Urdu, French, Spanish, Portuguese (Brazil), German, Russian, Polish, Turkish, Chinese (Simplified and Traditional), Japanese, Korean, Indonesian, Malay, Filipino, Hindi and Bengali.",
+          "The choice is saved to your account and follows you to every device. Until you choose, the app follows your browser's language.",
+          "Arabic and Urdu run right to left across the sidebar, dialogs, tables and the two-pane Reconcile screen. Amounts, dates and exchange rates stay readable inside right-to-left text, and charts keep time running left to right.",
+          "Numbers, dates, currency and percentages follow the language you chose. English looks exactly as it did.",
+          "Names you typed yourself, such as accounts, payees and categories, are shown as you wrote them.",
+          "Still in English for now: AI chat answers, the MCP guide, the API docs, these release notes and the public website.",
+        ],
+      },
+      {
+        heading: "Help us fix the translations",
+        items: [
+          "Every language except English carries a Beta badge. A machine wrote the translations and no native speaker has reviewed them yet, so some financial terms will be off.",
+          "If a phrase is wrong, awkward or cut off, use Send feedback in the app's menu, or open a Translation fix issue on GitHub. Tell us the language, the page, what it says now and what it should say.",
+          "Each language is a single file in the open-source repository, so you can also send the correction yourself as a pull request.",
+          "Want a language that is not on the list? Ask for it the same way.",
+        ],
+      },
+      {
+        heading: "Fonts",
+        items: [
+          "The font picker now lists only fonts that really cover the language on screen, and remembers one choice for each writing system. Picking a font in Arabic no longer changes English.",
+          "Eleven new fonts, all open-licensed and served by Finlynq itself: Noto Sans, Source Sans 3 and Roboto; Noto Sans Arabic, Cairo and Noto Naskh Arabic; Noto Nastaliq Urdu; Noto Sans Devanagari and Mukta for Hindi; Noto Sans Bengali and Anek Bangla.",
+          "Each font in the list is shown in its own face with a sample in your language. A font downloads only when you use it.",
+        ],
+      },
+      {
+        heading: "Signing in",
+        items: [
+          "Passkeys: add one in Settings, Account, then sign in with your fingerprint, face or device PIN instead of your password and two-factor code. Your data stays encrypted.",
+          "Two-factor sign-in has its own settings page with a QR code and ten one-time recovery codes.",
+          "Forgot password? on the sign-in page emails a reset link. Because your data is encrypted with your password, a reset erases the account's data, and the page says so before you confirm.",
+        ],
+      },
+      {
+        heading: "Budgets and reports",
+        items: [
+          "Category attributes: build your own trees over your categories, such as Needs and Wants or Fixed and Variable, and group reports by them.",
+          "Build your budget on category groups, on single categories, or on one of your attributes.",
+          "Expand all and Collapse all on the Income Statement.",
+        ],
+      },
+      {
+        heading: "Accounts",
+        items: [
+          "Credit limits on cards and lines of credit, with how much of the limit is used.",
+          "A payment due day for each liability. The Accounts list shows the next due date and counts down in the last week.",
+          "A quick note on each liability, stored encrypted.",
+        ],
+      },
+      {
+        heading: "Transactions and subscriptions",
+        items: [
+          "Click any row to edit it.",
+          "Find a charge by its amount: type 42.50 in the search box.",
+          "Look it up opens a web search for a payee you do not recognize. Only the payee text is sent.",
+          "The New list also shows rows your AI assistant added, so you can review them like bank feed rows.",
+          "Filter for transactions that are not in a category, and a rule action that skips a bank row.",
+          "Subscriptions can track recurring income, such as a salary or rent received, without counting it as a cost.",
+        ],
+      },
+      {
+        heading: "Bank feeds, AI and self-hosting",
+        items: [
+          "SimpleFIN investment rows that arrive with only an amount now get a share count, and an estimate says it is one.",
+          "Fixed: AI spending trends and the income statement added different currencies together. Each currency is now converted first.",
+          "Self-hosting: Node 24 is the supported runtime. Pull the new Docker image, or move to Node 24 if you build from source.",
+        ],
+      },
+    ],
+    githubUrl: "https://github.com/finlynq/finlynq/releases/tag/v3.9.0",
+  },
+  {
+    version: "3.8.0",
+    slug: "v3.8.0",
+    name: "Finlynq v3.8.0",
+    date: "2026-12-01",
+    current: false,
+    tagline:
+      "Finlynq v3.8.0 adds Forecast, a long-range planning page with scenarios and retirement, a loans redesign, a New list for synced transactions and goals that count part of an account.",
+    summary: [
+      "Finlynq v3.8.0 collects everything shipped since v3.7.0. The headline is Forecast, a new planning page, together with a redesign of how loans work.",
+      "Finlynq is an open-source (AGPL v3) personal finance app with a first-party Model Context Protocol (MCP) server, so you can track your money in the app and analyze it from Claude, ChatGPT, Gemini, Cursor, or any MCP-compatible assistant.",
+    ],
+    sections: [
+      {
+        heading: "Forecast",
+        items: [
+          "A new Forecast page projects your budget, loans and investments month by month for up to 50 years, starting from today's balances.",
+          "Fill blank budget lines from your own history, add inflation, and switch between rolling and calendar years.",
+          "Add events: a one-off expense, an income change, a new loan, a refinance, buying a home, extra debt payments, or a debt payoff strategy.",
+          "Save scenarios, make variants of them, freeze a snapshot, and compare two side by side.",
+          "Retirement: set your birth year and a retirement age to see how long your money lasts.",
+        ],
+      },
+      {
+        heading: "Loans",
+        items: [
+          "A loan's type is now a free label, such as Mortgage, Car loan or Car lease, and nothing is calculated from it.",
+          "Choose Standard or Balloon repayment (a lump sum at the end, such as a lease buyout).",
+          "Set the payments by how long (years, months or an exact number of payments), by the payment amount, or with your own schedule from a CSV. A live summary shows the payoff date and the total interest.",
+          "Every account linked to a loan counts as a debt payment in Budgets, and a paid-off loan stops planning payments.",
+        ],
+      },
+      {
+        heading: "Transactions and rules",
+        items: [
+          "New tab: rows your bank feed, imports or Auto-pilot rules brought in since you last looked, with the day each arrived and a Backdated badge, so a late charge never hides weeks back in the list.",
+          "By day view: transactions grouped under each date with that day's totals.",
+          "Filter for transactions with no category, see account logos in the list, and keep the merchant category code from bank feeds in its own field.",
+          "One-click catch-all rule that files anything no other rule matches into Uncategorized. Rule amounts take cents.",
+        ],
+      },
+      {
+        heading: "Dashboard, goals and health",
+        items: [
+          "Insights are available to everyone, with a period picker for top merchants and category trends.",
+          "The Budgets card shows your actual budget, and refunds lower spending instead of counting as spending.",
+          "Goals can count a fixed amount or a percentage of an account, and the checkmark asks before completing a goal.",
+          "Age of Money is fixed: it now tracks the age of the money behind your recent spending, first in first out.",
+          "Choose which accounts count toward your emergency fund, including a money market or stablecoin account.",
+          "Performance figures have a short explanation behind an info icon.",
+        ],
+      },
+      {
+        heading: "Look and setup",
+        items: [
+          "Dark style: Black, Dim gray or Midnight blue.",
+          "New-account setup offers starter categories, the real ways to bring in transactions, and how to connect your AI assistant. Sample data is gone; the one-click demo shows the app instead.",
+        ],
+      },
+      {
+        heading: "Mobile apps",
+        items: [
+          "Version 1.0.36 is live on Google Play and the App Store, with account logos and the new loan form. iPhone users also get everything from 1.0.35, including payee and tag suggestions and the Payees & tags screen.",
+        ],
+      },
+      {
+        heading: "Self-hosting and security",
+        items: [
+          "Security update: Next.js and other dependencies were updated to fix critical advisories. Pull the new Docker image.",
+          "What's New on a self-hosted server shows the release notes and tells you when a newer version is out.",
+          "European bank feeds are on the roadmap.",
+        ],
+      },
+    ],
+    githubUrl: "https://github.com/finlynq/finlynq/releases/tag/v3.8.0",
+  },
+  {
+    version: "3.7.0",
+    slug: "v3.7.0",
+    name: "Finlynq v3.7.0",
+    date: "2026-11-24",
+    current: false,
+    tagline:
+      "Finlynq v3.7.0 adds payee and tag suggestions with a cleanup page, saved reports and views, AI guidance notes, growth goals, account logos and Gemini support.",
+    summary: [
+      "Finlynq v3.7.0 collects everything shipped since v3.6.0. The headline is cleaner data: the app now suggests the payees and tags you already use as you type, and a new Payees & tags page merges the duplicates that built up over the years.",
+      "Finlynq is an open-source (AGPL v3) personal finance app with a first-party Model Context Protocol (MCP) server, so you can track your money in the app and analyze it from Claude, ChatGPT, Gemini, Cursor, or any MCP-compatible assistant.",
+    ],
+    sections: [
+      {
+        heading: "Payees, tags and notes",
+        items: [
+          "The Payee field suggests payees you have used before as you type, and picking one fills in the category you last used with it.",
+          "Tag fields suggest your existing tags with how often each is used, show finished tags as chips, and point out a new tag that is close to one you already have, such as Vacations next to Vacation.",
+          "New page, Settings > Payees & tags: every payee and tag with how many transactions use it, groups of likely duplicates, and Merge, Rename and Remove. A payee merge can also rename the old spelling on future imports.",
+          "Move to note: text that is not really a payee, such as Transfer to Savings, moves into the note in one step, and a note you already wrote is kept.",
+          "New transfers, swaps, opening balances and loan interest entries put their description in the note and leave the payee for who you actually paid.",
+          "These changes apply to your transactions only. What your bank sent is never changed.",
+        ],
+      },
+      {
+        heading: "Reports and dashboard",
+        items: [
+          "Save a report or a Transactions view under a name and open it again later, with date ranges like This year that move with the calendar. One Transactions view can open by default.",
+          "Reports can be filtered by tag.",
+          "The Cash Flow diagram and Year over Year report are available to everyone. Cash Flow pools your income first, then splits it into spending and surplus, with categories grouped.",
+          "The category view can group by year and show all of a category's history.",
+          "Split transactions count under each split's own category in every report.",
+          "The Net Worth line fills its card, scaled to your range so a month's change is visible, and shows each month's value on hover.",
+          "Monthly Income, Expenses, Budgets and Available to Spend each switch between last month and this month on their own.",
+          "Budgets show a Carried in column when money rolled over, and turning rollover off in one month leaves earlier months alone.",
+        ],
+      },
+      {
+        heading: "Accounts, goals and subscriptions",
+        items: [
+          "Give an account a logo, fetched from the bank's website or uploaded, instead of the letter.",
+          "Account groups show their subtotal on the Accounts page and the Balance Sheet, and a credit card you overpaid now lowers your liabilities instead of adding to them.",
+          "Growth goals: measure a goal by how much an account grows from a start date, not by its whole balance.",
+          "Mark a detected subscription as Not a subscription and it stops being suggested.",
+          "Duplicate a transaction to enter a similar one quickly.",
+        ],
+      },
+      {
+        heading: "Imports and bank feeds",
+        items: [
+          "Import opens on an overview of every account with something waiting, and Auto-pilot and Approve-each accounts can be worked through in one list.",
+          "Pending card charges from a SimpleFIN bank feed show on the account's page. They never count in a balance until the bank posts them.",
+          "Bank feeds sync when you open the app, and the false 90-day warning on every sync is gone.",
+          "A statement line is no longer skipped as already imported just because you typed a transaction of the same amount by hand.",
+          "A statement's closing balance is kept even when its transactions were already loaded.",
+        ],
+      },
+      {
+        heading: "AI assistants (MCP)",
+        items: [
+          "AI guidance: Finlynq's guides plus your own notes about your money, which an assistant reads before it starts. Edit them in Settings > AI guidance or on your phone.",
+          "Gemini can connect to Finlynq from the Gemini web app, and the connection guide has a Gemini tab.",
+          "An assistant can record income received as shares, create a cash sleeve, bring in prices for securities Finlynq cannot price, and open your saved reports and views.",
+          "Transactions an assistant records from another system can carry that system's id, so the same charge is never recorded twice.",
+          "58 tools.",
+        ],
+      },
+      {
+        heading: "Mobile apps",
+        items: [
+          "Android 1.0.34, on Google Play: a redesigned Budgets screen, budget rules, editing a payment on a loan schedule, and your AI guidance notes.",
+          "Payee and tag suggestions and the Payees & tags screen are in version 1.0.35, in Google Play review and on its way to the App Store as of this release, together with everything above for iPhone.",
+        ],
+      },
+      {
+        heading: "Self-hosting and fixes",
+        items: [
+          "Self-hosters can turn off public sign-up, and Docker images are published for ARM servers (linux/arm64) as well.",
+          "Crypto prices are right for coins Yahoo lists under a different ticker, such as Arbitrum, Aptos, Sui, Uniswap and Polygon.",
+          "Small currencies like the Uzbek som keep their exact rate even early on a day with no closing price yet.",
+          "Opening a picker in the Edit transaction dialog no longer scrolls the page behind it.",
+        ],
+      },
+    ],
+    githubUrl: "https://github.com/finlynq/finlynq/releases/tag/v3.7.0",
+  },
+  {
+    version: "3.6.0",
+    slug: "v3.6.0",
+    name: "Finlynq v3.6.0",
+    date: "2026-11-10",
+    current: false,
+    tagline:
+      "Finlynq v3.6.0 rebuilds Budgets as a cash-flow plan with rules that fill future months, adds phone widgets, and makes small-currency rates exact.",
+    summary: [
+      "Finlynq v3.6.0 collects everything shipped since v3.5.0. The headline is Budgets: rebuilt as a plan for the whole month's money in and out, and now able to follow a formula into the months ahead without ever rewriting the months behind you.",
+      "Finlynq is an open-source (AGPL v3) personal finance app with a first-party Model Context Protocol (MCP) server, so you can track your money in the app and analyze it from Claude, ChatGPT, Cursor, or any MCP-compatible assistant.",
+    ],
+    sections: [
+      {
+        heading: "Budgets",
+        items: [
+          "Budgets is now a cash-flow plan. Every income and spending category is listed, budgeted or not, next to your loan payments, so you can see what is left to plan for the month.",
+          "Budget a whole category group as one line, roll leftover money into next month, and fill budgets from last month, an average or the same month last year.",
+          "New: budget rules. Give a budget a formula, such as $400 a month rising 3% every January, from a start month to an end month or with no end. Several rules can add up on one budget.",
+          "Adjust any month on top of its rules, up or down, or use one amount for a month and ignore the rules there.",
+          "Months that have ended keep their budgets. Rules fill this month and later, so changing or deleting a rule never rewrites your history.",
+          "Fill budgets now offers Only this month, or This and future months, which adds a rule to each budget and tells you which existing rules it ends.",
+        ],
+      },
+      {
+        heading: "Mobile apps",
+        items: [
+          "Home-screen widgets on Android and iOS: Left to spend, Upcoming payments, Net worth and Add transaction. They show what the app last loaded and never hold your sign-in.",
+          "Budgets on Android follows the new Budgets page: every category, loan payments, carryover and Fill.",
+          "Read your feedback threads and our replies in the app. On Android, Home tells you when a newer version is in the store.",
+          "Review and record emailed bank alerts from your phone, and pick dates from a calendar.",
+          "Budget rules on the phone and editing a payment on a loan schedule are in version 1.0.32, in Google Play review and on its way to the App Store as of this release.",
+        ],
+      },
+      {
+        heading: "Loans",
+        items: [
+          "Loans are a sortable list instead of cards, which helps once you track more than a few.",
+          "Change a payment on a loan's schedule, more, less or skipped, and the interest and payoff date follow.",
+        ],
+      },
+      {
+        heading: "Investing",
+        items: [
+          "Portfolio performance leaves new money out. Deposits and transfers in no longer count as returns, in both the time-weighted and money-weighted figures, across your whole history.",
+          "Cost basis over time uses the exchange rate of each purchase, so the cost line on the performance chart no longer moves with currency swings.",
+          "An investment account you emptied reads zero in your net worth history instead of carrying its last value.",
+          "Rounding leftovers from fund sales count as closed positions, and every fund shows its name on All Holdings.",
+          "PAX Gold and Tether Gold are priced when the holding is marked as crypto, and securities that changed ticker suggest their new symbol.",
+        ],
+      },
+      {
+        heading: "Currencies",
+        items: [
+          "Today's exchange rate is read at full precision. Small currencies were converted at a rounded rate: the Indonesian rupiah and Uzbek som read as 10,000 to the dollar instead of about 18,000 and 12,000, and the Korean won and Colombian peso were 5 to 8% off. Amounts already converted with the rounded rate are recalculated.",
+          "Show exchange rates inverted (1 USD = 18,039 IDR) wherever a rate appears, from Settings, General.",
+          "A currency you switch your reports to can be picked for accounts and other records straight away.",
+        ],
+      },
+      {
+        heading: "Imports and everyday fixes",
+        items: [
+          "Searching transactions covers your whole history, not only the newest 1,000 rows.",
+          "Emailed bank alerts are recorded under the merchant, and an email a rule matched but held back says why and can be recorded with one click.",
+          "A sign that looks unusual for a category is a heads-up, never a refusal, wherever a transaction is booked.",
+          "Booking a bank row as a transfer keeps its date, amount and accounts.",
+          "Restoring a backup either completes or changes nothing. A failed restore no longer empties your account.",
+          "Problems a bank feed reports during a sync are listed in Settings, Bank feeds.",
+        ],
+      },
+      {
+        heading: "AI assistants (MCP)",
+        items: [
+          "manage_budgets can list, add, change and delete budget rules, adjust a month, and fill with rules. get_budget_summary shows how each budget is made up.",
+          "An assistant can create an account, subscription or holding in any currency you can report in.",
+          "54 tools: the broken add_snapshot tool is gone, since net worth history is built from your transactions automatically.",
+        ],
+      },
+    ],
+    githubUrl: "https://github.com/finlynq/finlynq/releases/tag/v3.6.0",
+  },
+  {
     version: "3.5.0",
     slug: "v3.5.0",
     name: "Finlynq v3.5.0",
     date: "2026-10-13",
-    current: true,
+    current: false,
     tagline:
       "Finlynq v3.5.0 adds loans with real interest handling, a cost basis method you choose, reports by year, by category and on a calendar, and a merged Subscriptions page.",
     summary: [

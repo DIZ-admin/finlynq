@@ -21,6 +21,7 @@ import { and, eq, gte, inArray, lte } from "drizzle-orm";
 import { todayISO } from "@/lib/utils/date";
 import { marketFetch } from "@/lib/market-fetch";
 import { toYahooSymbol } from "@/lib/securities/yahoo-symbol";
+import { NegativeQuoteCache } from "@/lib/securities/negative-quote-cache";
 
 // FINLYNQ-201: the ETF-vs-stock classification no longer relies on a hardcoded
 // ETF registry. The badge is driven by Yahoo's `quoteType`/`instrumentType`
@@ -72,9 +73,20 @@ export function isEtfQuoteType(quoteType: string | null | undefined): boolean {
 //   2. An in-memory negative cache (per process) skips a known-bad symbol for a
 //      while so it can't re-stall every request. Entries expire so a transient
 //      Yahoo outage self-heals. Misses are logged so bad holding tickers surface.
+//      A timeout / 5xx / 429 is cached for 10 min; a run of CONSECUTIVE HTTP
+//      404s (Yahoo: "symbol may be delisted") doubles per strike up to 24 h,
+//      because prod was re-asking for ~21 delisted tickers every 10 min for
+//      days (2026-10-31). Mechanics + rationale: securities/negative-quote-cache.ts.
 const QUOTE_FETCH_TIMEOUT_MS = 4000;
-const NEGATIVE_QUOTE_TTL_MS = 10 * 60 * 1000; // 10 min
-const negativeQuoteCache = new Map<string, number>(); // symbol -> expiry epoch ms
+const negativeQuoteCache = new NegativeQuoteCache();
+// Misses on HISTORICAL lookups are kept apart from live ones (2026-11-07). They
+// used to share the cache above, so one refused request for an old date (a
+// window before the listing, or a half-typed Reports date like 0002-01-01)
+// stopped the LIVE price of that ticker for every user for 10 minutes. Prod hit
+// it 9 times in one day, about 80 tickers at once (AAPL, MSFT, SPY...). History
+// lookups still skip a ticker with a live miss: one Yahoo doesn't know has no
+// history either.
+const historicalMissCache = new NegativeQuoteCache();
 
 // ── Intraday TTL for "today's" cache row (FINLYNQ-204) ──────────────────────
 // A price_cache row dated todayISO() is reused as a cache hit only for this long;
@@ -107,21 +119,60 @@ export function isPriceCacheRowStale(
 }
 
 function isQuoteNegativelyCached(symbol: string): boolean {
-  const exp = negativeQuoteCache.get(symbol);
-  if (exp == null) return false;
-  if (Date.now() > exp) {
-    negativeQuoteCache.delete(symbol);
-    return false;
-  }
-  return true;
+  return negativeQuoteCache.isCached(symbol);
 }
 
-function markQuoteMiss(symbol: string, reason: string): void {
-  negativeQuoteCache.set(symbol, Date.now() + NEGATIVE_QUOTE_TTL_MS);
-
+/**
+ * Record a miss. `status` is the HTTP status when Yahoo answered (404 is the
+ * only one that lengthens the back-off); null for a timeout / network error.
+ */
+function markQuoteMiss(symbol: string, reason: string, status: number | null = null): void {
+  const { ttlMs, notFoundStrikes } = negativeQuoteCache.markMiss(symbol, status);
+  // Keep `no live quote for "<symbol>"` verbatim — the ops runbook greps it.
   console.warn(
-    `[price-service] no live quote for "${symbol}" (${reason}) — negative-cached for ${NEGATIVE_QUOTE_TTL_MS / 60000}m`,
+    `[price-service] no live quote for "${symbol}" (${reason}) — negative-cached for ${Math.round(ttlMs / 60000)}m${
+      notFoundStrikes > 1 ? ` (404 x${notFoundStrikes})` : ""
+    }`,
   );
+}
+
+/** History lookups skip a symbol with a recent live OR historical miss. */
+function isHistoryNegativelyCached(symbol: string): boolean {
+  return negativeQuoteCache.isCached(symbol) || historicalMissCache.isCached(symbol);
+}
+
+/**
+ * Record a miss on a historical lookup. It only stops further HISTORY lookups
+ * for the symbol (the rebuild walk would otherwise re-ask once per day); the
+ * live quote is unaffected.
+ */
+function markHistoryMiss(symbol: string, reason: string, status: number | null = null): void {
+  const { ttlMs, notFoundStrikes } = historicalMissCache.markMiss(symbol, status);
+  console.warn(
+    `[price-service] no historical quote for "${symbol}" (${reason}) — history lookups skipped for ${Math.round(ttlMs / 60000)}m${
+      notFoundStrikes > 1 ? ` (404 x${notFoundStrikes})` : ""
+    }`,
+  );
+}
+
+/**
+ * A successful fetch ends a 404 run — the next miss starts over at 10 min.
+ * Any 200, live or historical, proves Yahoo knows the symbol, so both caches
+ * forget it.
+ */
+function clearQuoteMiss(symbol: string): void {
+  negativeQuoteCache.clear(symbol);
+  historicalMissCache.clear(symbol);
+}
+
+/** Outcome of one live chart call: the quote, or WHY there is none. */
+type LiveQuoteOutcome =
+  | { ok: true; quote: QuoteResult }
+  | { ok: false; quote: null; status: number | null; reason: string };
+
+/** `AbortSignal.timeout` rejects with a DOMException named TimeoutError. */
+function isTimeoutError(e: unknown): boolean {
+  return typeof e === "object" && e !== null && (e as { name?: unknown }).name === "TimeoutError";
 }
 
 // ── Per-symbol earliest-available-date memo (snapshot-rebuild storm fix) ─────
@@ -281,6 +332,39 @@ async function writePriceCache(
  * (e.g. the Add-security lookup) must call this LIVE path instead.
  */
 export async function fetchQuoteLive(symbol: string): Promise<QuoteResult | null> {
+  return (await fetchQuoteLiveOutcome(symbol)).quote;
+}
+
+/**
+ * A live quote that honours the negative cache, with no price_cache read: a
+ * symbol Yahoo recently refused is not asked again until its back-off ends
+ * (404s double up to 24 h), a miss is recorded, a hit clears it. For valuing
+ * HELD symbols that have their own fallback (crypto-service: Yahoo first, then
+ * CoinGecko). Plain `fetchQuoteLive` stays side-effect-free for lookups of
+ * what a user is typing, so a half-typed ticker never blocks a real one.
+ *
+ * Before this the crypto path re-asked Yahoo for its dead pairs (FTM-USD,
+ * UNI-USD, MATIC-USD) on every portfolio load (prod 2026-11-13).
+ */
+export async function fetchQuoteLiveBackoff(symbol: string): Promise<QuoteResult | null> {
+  if (isQuoteNegativelyCached(symbol)) return null;
+  const live = await fetchQuoteLiveOutcome(symbol);
+  if (!live.ok) {
+    markQuoteMiss(symbol, live.reason, live.status);
+    return null;
+  }
+  clearQuoteMiss(symbol);
+  return live.quote;
+}
+
+/**
+ * The live fetch itself. Returns the miss REASON next to a null quote so the
+ * negative cache can tell a 404 (unknown symbol → longer back-off) from a
+ * timeout / 5xx (transient → 10 min). Does NOT touch the negative cache —
+ * `fetchQuote` / `fetchMultipleQuotes` own that, so the Add-security lookup
+ * and crypto-service can call `fetchQuoteLive` without side effects.
+ */
+async function fetchQuoteLiveOutcome(symbol: string): Promise<LiveQuoteOutcome> {
   try {
     const res = await marketFetch(
       `${YAHOO_BASE}/chart/${encodeURIComponent(toYahooSymbol(symbol))}?interval=1d&range=1d`,
@@ -303,15 +387,15 @@ export async function fetchQuoteLive(symbol: string): Promise<QuoteResult | null
         signal: AbortSignal.timeout(QUOTE_FETCH_TIMEOUT_MS),
       }
     );
-    if (!res.ok) return null;
+    if (!res.ok) return { ok: false, quote: null, status: res.status, reason: `http ${res.status}` };
     const data = await res.json();
     const meta = data.chart?.result?.[0]?.meta;
-    if (!meta) return null;
+    if (!meta) return { ok: false, quote: null, status: res.status, reason: "no data" };
 
     const price = meta.regularMarketPrice ?? 0;
     const previousClose: number | null = resolvePreviousClose(meta);
     const { change, changePct } = deriveDayChange(price, previousClose);
-    return {
+    const quote: QuoteResult = {
       symbol,
       price,
       currency: meta.currency ?? "USD",
@@ -324,8 +408,9 @@ export async function fetchQuoteLive(symbol: string): Promise<QuoteResult | null
       // durable `securities.asset_type`.
       quoteType: (meta.instrumentType as string | undefined) ?? null,
     };
-  } catch {
-    return null;
+    return { ok: true, quote };
+  } catch (e) {
+    return { ok: false, quote: null, status: null, reason: isTimeoutError(e) ? "timeout" : "network error" };
   }
 }
 
@@ -344,16 +429,18 @@ export async function fetchQuote(symbol: string): Promise<QuoteResult | null> {
   // A stale today-row is negatively-cached too → keep serving the stale value
   // (retain-on-failure) rather than re-stalling on a known-bad symbol.
   if (isQuoteNegativelyCached(symbol)) return cached ? cached.quote : null;
-  const live = await fetchQuoteLive(symbol);
-  if (!live) {
-    markQuoteMiss(symbol, "no data / timeout");
+  const live = await fetchQuoteLiveOutcome(symbol);
+  if (!live.ok) {
+    markQuoteMiss(symbol, live.reason, live.status);
     // FINLYNQ-204: a failed re-fetch of a stale today-row RETAINS the stale value
     // (its fetched_at is left untouched, so it re-tries on the next read) — never
     // blank a previously-priced holding. A true miss still returns null.
     return cached ? cached.quote : null;
   }
-  await writePriceCache(symbol, today, live.price, live.currency, live.previousClose ?? null);
-  return live;
+  clearQuoteMiss(symbol);
+  const q = live.quote;
+  await writePriceCache(symbol, today, q.price, q.currency, q.previousClose ?? null);
+  return q;
 }
 
 /**
@@ -387,15 +474,17 @@ export async function fetchMultipleQuotes(symbols: string[]): Promise<Map<string
   // Fetch in batches of 5 to avoid rate limiting.
   for (let i = 0; i < refetch.length; i += 5) {
     const batch = refetch.slice(i, i + 5);
-    const quotes = await Promise.all(batch.map((s) => fetchQuoteLive(s)));
+    const outcomes = await Promise.all(batch.map((s) => fetchQuoteLiveOutcome(s)));
     for (let j = 0; j < batch.length; j++) {
-      const q = quotes[j];
-      if (!q) {
-        markQuoteMiss(batch[j], "no data / timeout");
+      const outcome = outcomes[j];
+      if (!outcome.ok) {
+        markQuoteMiss(batch[j], outcome.reason, outcome.status);
         // Stale today-row: leave the seeded last-known value in `results` and its
         // fetched_at untouched so it re-tries next read. True miss: stays absent.
         continue;
       }
+      clearQuoteMiss(batch[j]);
+      const q = outcome.quote;
       results.set(q.symbol, q);
       await writePriceCache(q.symbol, today, q.price, q.currency, q.previousClose ?? null);
     }
@@ -504,8 +593,10 @@ async function cacheHistoricalWindow(
  * caller decides how/where to persist (e.g. crypto writes under "CRYPTO:<SYM>").
  *
  * Negative-cache aware: a symbol Yahoo can't serve (delisted/unknown ticker, or
- * a timeout) is skipped on subsequent calls for NEGATIVE_QUOTE_TTL_MS so a
- * multi-year crypto rebuild doesn't re-hit a hopeless ticker once per old date.
+ * a timeout) is skipped on subsequent history calls for the negative-cache TTL
+ * (10 min, longer for repeat 404s) so a multi-year crypto rebuild doesn't re-hit
+ * a hopeless ticker once per old date. The miss goes to the HISTORY cache, so it
+ * never stops the live quote.
  * Returns [] on miss/empty (never throws). Closes are in the ticker's quote
  * currency (callers use `<SYM>-USD` tickers → USD).
  */
@@ -514,7 +605,7 @@ export async function fetchYahooDailyCloses(
   fromDate: string,
   today: string,
 ): Promise<Array<{ date: string; close: number }>> {
-  if (isQuoteNegativelyCached(symbol)) return [];
+  if (isHistoryNegativelyCached(symbol)) return [];
   // No provider data exists before this symbol's first bar — skip the doomed
   // fetch that would only re-return post-inception data we already cached (the
   // snapshot-rebuild pre-inception storm). Earlier-dated walk days short-circuit
@@ -523,7 +614,8 @@ export async function fetchYahooDailyCloses(
   try {
     const period1 = Math.floor(Date.parse(`${fromDate}T00:00:00Z`) / 1000);
     const period2 = Math.floor(Date.now() / 1000);
-    if (!Number.isFinite(period1) || period1 >= period2) return [];
+    // Yahoo answers 400 to a window that starts before 1970 (negative period1).
+    if (!Number.isFinite(period1) || period1 < 0 || period1 >= period2) return [];
     const url = `${YAHOO_BASE}/chart/${encodeURIComponent(toYahooSymbol(symbol))}?period1=${period1}&period2=${period2}&interval=1d`;
     const res = await marketFetch(url, {
       headers: { "User-Agent": "Mozilla/5.0" },
@@ -531,10 +623,12 @@ export async function fetchYahooDailyCloses(
       signal: AbortSignal.timeout(QUOTE_FETCH_TIMEOUT_MS),
     });
     if (!res.ok) {
-      markQuoteMiss(symbol, `chart http ${res.status}`);
+      markHistoryMiss(symbol, `chart http ${res.status}`, res.status);
       return [];
     }
     const data = await res.json();
+    // A 200 means Yahoo KNOWS the symbol — end any 404 run before judging the bars.
+    clearQuoteMiss(symbol);
     const result = data.chart?.result?.[0];
     const timestamps: number[] = result?.timestamp ?? [];
     const closes: (number | null)[] = result?.indicators?.quote?.[0]?.close ?? [];
@@ -547,7 +641,7 @@ export async function fetchYahooDailyCloses(
       out.push({ date: d, close: c });
     }
     if (out.length === 0) {
-      markQuoteMiss(symbol, "no historical closes");
+      markHistoryMiss(symbol, "no historical closes");
       return [];
     }
     // Yahoo returns bars from period1 (=fromDate) onward; a first bar LATER than
@@ -557,7 +651,7 @@ export async function fetchYahooDailyCloses(
     if (out[0].date > fromDate) noteEarliestDataDate(symbol, out[0].date);
     return out;
   } catch {
-    markQuoteMiss(symbol, "chart timeout/error");
+    markHistoryMiss(symbol, "chart timeout/error");
     return [];
   }
 }
@@ -578,7 +672,7 @@ export async function fetchQuoteAtDate(symbol: string, date: string): Promise<Qu
   // Skip a symbol Yahoo recently couldn't serve historically — without this a
   // ticker with no chart data is re-fetched once PER DAY across the whole rebuild
   // walk (the FYIXX money-market re-fetch storm this guards against).
-  if (isQuoteNegativelyCached(symbol)) return null;
+  if (isHistoryNegativelyCached(symbol)) return null;
   try {
     // Window: 7 days BEFORE the target (so a weekend/holiday target still lands
     // on a real close) through HISTORICAL_WINDOW_FORWARD_DAYS AFTER it (capped at
@@ -594,6 +688,9 @@ export async function fetchQuoteAtDate(symbol: string, date: string): Promise<Qu
     );
     const period1 = Math.floor(windowStart.getTime() / 1000);
     const period2 = Math.floor(windowEndMs / 1000);
+    // Yahoo answers 400 to a window that starts before 1970 (negative period1),
+    // and an unparseable date gives NaN. Neither is worth a request.
+    if (!Number.isFinite(period1) || period1 < 0) return null;
     const url = `${YAHOO_BASE}/chart/${encodeURIComponent(toYahooSymbol(symbol))}?period1=${period1}&period2=${period2}&interval=1d`;
     const res = await marketFetch(url, {
       headers: { "User-Agent": "Mozilla/5.0" },
@@ -602,12 +699,15 @@ export async function fetchQuoteAtDate(symbol: string, date: string): Promise<Qu
     });
     if (!res.ok) {
       // 400 "Data doesn't exist" (a window entirely before the listing date) or
-      // any HTTP error: negative-cache so the rebuild walk doesn't re-hit this
-      // symbol every pre-inception day (the V3AA.L 400-per-day case).
-      markQuoteMiss(symbol, `chart http ${res.status}`);
+      // any HTTP error: skip further history lookups so the rebuild walk doesn't
+      // re-hit this symbol every pre-inception day (the V3AA.L 400-per-day case).
+      // The live quote is unaffected (history misses have their own cache).
+      markHistoryMiss(symbol, `chart http ${res.status}`, res.status);
       return null;
     }
     const data = await res.json();
+    // A 200 means Yahoo KNOWS the symbol — end any 404 run before judging the bars.
+    clearQuoteMiss(symbol);
     const result = data.chart?.result?.[0];
     if (!result) return null;
     const meta = result.meta ?? {};
@@ -657,7 +757,7 @@ export async function fetchQuoteAtDate(symbol: string, date: string): Promise<Qu
           previousClose: null,
         };
       }
-      markQuoteMiss(symbol, "no historical closes");
+      markHistoryMiss(symbol, "no historical closes");
       return null;
     }
     // Persist the FULL window (forward-filled to one row per calendar day) — not
@@ -684,7 +784,7 @@ export async function fetchQuoteAtDate(symbol: string, date: string): Promise<Qu
   } catch {
     // Timeout / network error: negative-cache so a slow ticker isn't re-fetched
     // once per day across the rebuild walk (mirrors fetchYahooDailyCloses).
-    markQuoteMiss(symbol, "chart timeout/error");
+    markHistoryMiss(symbol, "chart timeout/error");
     return null;
   }
 }

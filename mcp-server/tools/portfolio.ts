@@ -24,7 +24,7 @@ import {
   type PgToolContext,
 } from "./_shared";
 import { aggregateHoldings } from "../../src/lib/portfolio/aggregate-holdings";
-import { combineLotCost, costMetrics, type CostBasisMethod } from "../../src/lib/portfolio/cost-metrics";
+import { closeDustPosition, combineLotCost, costMetrics, type CostBasisMethod } from "../../src/lib/portfolio/cost-metrics";
 import { loadLotCostByHolding } from "../../src/lib/portfolio/lots/cost-basis";
 import { resolveTickerInput } from "../../src/lib/securities/isin-resolve";
 import { rememberSecurityIsin } from "../../src/lib/securities/isin-store";
@@ -51,8 +51,11 @@ import {
   gcOrphanSecurity,
 } from "../../src/lib/securities/resolve";
 import {
-  resolveOrCreateInvestmentIncomeCategory,
+  pickInvestmentIncomeCategoryId,
 } from "../../src/lib/investment-income-category";
+import {
+  resolveOrCreateCashSleeve,
+} from "../../src/lib/portfolio/resolve-position";
 import {
   getRate,
 } from "../../src/lib/fx-service";
@@ -67,6 +70,7 @@ import {
   recordSwap,
   recordInKindTransfer,
   recordPortfolioIncomeOrExpense,
+  recordReinvestedIncomeInShares,
   recordFxConversion,
   recordBrokerageDeposit,
   recordBrokerageWithdrawal,
@@ -93,7 +97,7 @@ import {
 import { registerAlias, registerManageTool } from "./_consolidate";
 
 export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
-  const { db, userId, dek, encNote } = ctx;
+  const { db, userId, dek } = ctx;
 
 
   // ── portfolio_* operation tools (canonical portfolio writes) ────────────────
@@ -175,7 +179,7 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
     // operations.ts also throws plain Errors for guard violations (qty<=0,
     // same source/dest account, cash-sleeve passed to in-kind, etc.). Surface
     // the message rather than letting it escape as a 500.
-    if (e instanceof Error && /^record(Buy|Sell|Swap|InKindTransfer|PortfolioIncomeOrExpense|FxConversion|Brokerage)/.test(e.message)) {
+    if (e instanceof Error && /^record(Buy|Sell|Swap|InKindTransfer|PortfolioIncomeOrExpense|ReinvestedIncomeInShares|FxConversion|Brokerage)/.test(e.message)) {
       return e.message;
     }
     return null;
@@ -188,8 +192,9 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
   // preserved: each op still calls the sanctioned operations.ts helper
   // (recordBuy/recordSell/…) — NEVER a raw INSERT. Cash-leg sign convention,
   // DEK-gating, lot hooks, invalidateUser + markSnapshotsDirty all VERBATIM.
-  // add_snapshot stays STANDALONE (it writes portfolio_snapshots, not a ledger
-  // entry — owner decision #5).
+  // add_snapshot was REMOVED 2026-11-08: it wrote a `net_worth_snapshots`
+  // table prod no longer has (every call failed), and net-worth history is
+  // built from transactions automatically (portfolio_snapshots self-heal).
   async function opEntryBuy(argsObj: {
     account?: string;
     account_id?: number;
@@ -341,40 +346,65 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
   async function opEntryIncomeExpense(argsObj: {
     account?: string;
     account_id?: number;
-    currency: string;
+    settleAs?: "cash" | "shares";
+    currency?: string;
     amount: number;
     incomeType?: "dividend" | "interest" | "fee" | "other";
     relatedHolding?: string;
     relatedHoldingId?: number;
+    holding?: string;
+    holdingId?: number;
+    quantity?: number;
     categoryId?: number;
     date?: string;
     payee?: string;
     note?: string;
     tags?: string;
   }): Promise<ToolResult> {
-      const { account, account_id, currency, amount, incomeType, relatedHolding, relatedHoldingId, categoryId, date, payee, note, tags } = argsObj;
+      const { account, account_id, settleAs, currency, amount, incomeType, relatedHolding, relatedHoldingId, holding, holdingId, quantity, categoryId, date, payee, note, tags } = argsObj;
       if (!dek) return err("Recording this portfolio entry requires an active session DEK — log in again to encrypt the rows.");
       const accounts = await loadOpAccounts();
       const a = resolveOpAccount("account", account, account_id, accounts);
       if (!a.ok) return err(a.error);
       const investmentError = investmentAccountError(a.acct);
       if (investmentError) return err(investmentError);
+      const txDate = date ?? today();
+
+      // ── Income received AS SHARES (single-row DRIP, e.g. an RSU vest) ──
+      // The web form's "Settle into: Holding (shares)" path: ONE row on the
+      // stock holding, quantity = shares received, amount = their value, cost
+      // basis = value / quantity. No cash sleeve is touched, so no currency
+      // (the holding's own is used). Same helper as the web route.
+      if (settleAs === "shares") {
+        if (amount <= 0) return err("Income received as shares needs a positive amount (the value of the shares).");
+        if (quantity == null || !(quantity > 0)) return err("Income received as shares needs `quantity` (> 0): the number of shares received.");
+        if (relatedHolding != null || relatedHoldingId != null) return err("relatedHolding is for cash entries; with settleAs:'shares' the entry is booked on `holding` itself.");
+        const h = await resolveOpHolding("holding", Number(a.acct.id), holding, holdingId);
+        if (!h.ok) return err(h.error);
+        const sharesCategoryId = await pickInvestmentIncomeCategoryId(db, userId, dek, { categoryId, incomeType, amount });
+        try {
+          const result = await recordReinvestedIncomeInShares({ userId, dek, accountId: Number(a.acct.id), holdingId: h.id, qty: quantity, amount, categoryId: sharesCategoryId, date: txDate, payee, note, tags, source: "mcp_http" });
+          invalidateUserTxCache(userId);
+          await markSnapshotsDirty(userId, txDate);
+          return text({ success: true, data: { ...result, settleAs: "shares", categoryId: sharesCategoryId, resolvedAccount: { id: Number(a.acct.id), name: String(a.acct.name ?? "") }, message: `Recorded ${quantity} share(s) worth ${amount} received as income on holding #${h.id} on ${txDate} in ${a.acct.name}.` } });
+        } catch (e) {
+          const m = mapPortfolioOpError(e);
+          if (m) return err(m);
+          throw e;
+        }
+      }
+
+      // ── Cash-sleeve income / expense ──
+      if (!currency) return err("Pass `currency`: the cash sleeve to credit or debit. (Or settleAs:'shares' with holding + quantity for income received as shares.)");
+      if (holding != null || holdingId != null || quantity != null) return err("holding / quantity are for settleAs:'shares'. For a cash entry, use relatedHolding to tag the position it relates to.");
       let relatedId: number | null = null;
       if (relatedHolding != null || relatedHoldingId != null) {
         const rh = await resolveOpHolding("relatedHolding", Number(a.acct.id), relatedHolding, relatedHoldingId);
         if (!rh.ok) return err(rh.error);
         relatedId = rh.id;
       }
-      // Category precedence mirrors the REST route: explicit categoryId wins;
-      // else map the income type to its canonical category when the sign agrees.
-      let resolvedCategoryId: number | null = categoryId ?? null;
-      if (resolvedCategoryId == null && incomeType && incomeType !== "other") {
-        const wantIncome = incomeType === "dividend" || incomeType === "interest";
-        if ((wantIncome && amount > 0) || (incomeType === "fee" && amount < 0)) {
-          resolvedCategoryId = await resolveOrCreateInvestmentIncomeCategory(db, userId, dek, incomeType);
-        }
-      }
-      const txDate = date ?? today();
+      // Same category rule as the web route (investment-income-category.ts).
+      const resolvedCategoryId = await pickInvestmentIncomeCategoryId(db, userId, dek, { categoryId, incomeType, amount });
       try {
         const result = await recordPortfolioIncomeOrExpense({ userId, dek, accountId: Number(a.acct.id), currency, amount, relatedHoldingId: relatedId, categoryId: resolvedCategoryId, date: txDate, payee, note, tags, source: "mcp_http" });
         invalidateUserTxCache(userId);
@@ -497,7 +527,7 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
   registerManageTool(
     server,
     "portfolio_record_entry",
-    "Record a lot-aware portfolio ledger entry; `entry_type` selects the operation. Values: buy, sell, swap, transfer, income_expense, fx_conversion, deposit, withdrawal. Writes the canonical, sign-correct legs (stock +, cash −, sum 0) via the operations engine — cash sleeves must already exist. CREATE-ONLY (edit on the web). For a net-worth snapshot use add_snapshot.",
+    "Record a lot-aware portfolio ledger entry; `entry_type` selects the operation. Values: buy, sell, swap, transfer, income_expense, fx_conversion, deposit, withdrawal. Writes the canonical, sign-correct legs (stock +, cash −, sum 0) via the operations engine. A missing cash sleeve is created with manage_holdings (op: add_cash_sleeve). income_expense with settleAs:'shares' books income received as shares (reinvested dividend, RSU vest) in one entry. CREATE-ONLY (edit on the web).",
     z.discriminatedUnion("entry_type", [
       z.object({
         entry_type: z.literal("buy"),
@@ -561,8 +591,12 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
       z.object({
         entry_type: z.literal("income_expense"),
         ...accountRef,
-        currency: supportedCurrencyEnum.describe("Currency of the cash sleeve to credit/debit (ISO code)."),
-        amount: z.number().refine((v) => v !== 0, { message: "amount cannot be 0" }).describe("Positive = income (dividend/interest), negative = expense (fee)."),
+        settleAs: z.enum(["cash", "shares"]).optional().describe("cash (default): credit/debit a cash sleeve. shares: income received as shares on `holding` (reinvested dividend, RSU vest); one entry, cost basis = amount / quantity, no cash moves."),
+        currency: supportedCurrencyEnum.optional().describe("Currency of the cash sleeve to credit/debit (ISO code). Required for settleAs cash; shares use the holding's currency."),
+        amount: z.number().refine((v) => v !== 0, { message: "amount cannot be 0" }).describe("Cash: positive = income (dividend/interest), negative = expense (fee). Shares: the value of the shares received (> 0)."),
+        holding: z.string().optional().describe("settleAs shares: holding (name/ticker) the shares land on, in this account. Pass this or holdingId."),
+        holdingId: z.number().int().optional().describe("settleAs shares: portfolio_holdings.id of that holding (exact)."),
+        quantity: z.number().positive().optional().describe("settleAs shares: number of shares received (> 0)."),
         incomeType: z.enum(["dividend", "interest", "fee", "other"]).optional().describe("Category hint. dividend/interest apply to income (amount>0); fee to expense (amount<0); other leaves the category unset. Ignored when categoryId is given."),
         relatedHolding: z.string().optional().describe("Holding (name/ticker) this income/expense relates to, for reporting. Pass this or relatedHoldingId."),
         relatedHoldingId: z.number().int().optional().describe("portfolio_holdings.id this relates to."),
@@ -635,36 +669,6 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
     },
   );
 
-
-
-  // ── add_snapshot ───────────────────────────────────────────────────────────
-  server.tool(
-    "add_snapshot",
-    "Record a net-worth snapshot for tracking wealth over time",
-    {
-      date: ymdDate.optional().describe("YYYY-MM-DD (default: today)"),
-      note: z.string().optional(),
-    },
-    async ({ date, note }) => {
-      const snapshotDate = date ?? new Date().toISOString().split("T")[0];
-      const balances = await q(db, sql`
-        SELECT a.currency, COALESCE(SUM(t.amount), 0) as balance
-        FROM accounts a
-        LEFT JOIN transactions t ON t.account_id = a.id AND t.user_id = ${userId}
-        WHERE a.user_id = ${userId}
-        GROUP BY a.id, a.currency
-      `);
-      const totalByCurrency: Record<string, number> = {};
-      for (const b of balances) {
-        totalByCurrency[b.currency] = (totalByCurrency[b.currency] ?? 0) + Number(b.balance);
-      }
-      await db.execute(sql`
-        INSERT INTO net_worth_snapshots (user_id, date, balances, note)
-        VALUES (${userId}, ${snapshotDate}, ${JSON.stringify(totalByCurrency)}, ${encNote(note)})
-      `);
-      return text({ success: true, data: { date: snapshotDate, balances: totalByCurrency } });
-    }
-  );
 
 
   // ── op: add — lifted VERBATIM from add_portfolio_holding ───────────────────
@@ -806,6 +810,47 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
   }
 
   // ── op: update — lifted VERBATIM from update_portfolio_holding ─────────────
+  // ── op: add_cash_sleeve — mirrors POST /api/portfolio/holdings/cash-sleeve ──
+  // An assistant could not create a sleeve at all, so any buy, deposit or
+  // cash income in a currency the brokerage had no sleeve for failed with
+  // "No <CCY> cash sleeve". Wraps the shared resolveOrCreateCashSleeve
+  // (idempotent on the partial unique index; does the holding_accounts
+  // pairing). Unlike the web route it refuses a non-investment account: a
+  // holding on a chequing account would make its balance read as holdings.
+  async function opHoldingAddCashSleeve(args: {
+    account?: string;
+    account_id?: number;
+    currency: string;
+  }): Promise<ToolResult> {
+      if (!dek) return err("Creating a cash sleeve requires an active session DEK — log in again.");
+      const rawAccounts = await q(db, sql`
+        SELECT id, currency, is_investment, name_ct, alias_ct FROM accounts
+        WHERE user_id = ${userId} AND archived = false
+      `);
+      const allAccounts = decryptNameish(rawAccounts, dek);
+      const aout = resolveOrReport("account", resolveEntity({ entity: "account", id: args.account_id, name: args.account, options: allAccounts }));
+      if ("report" in aout) return aout.report;
+      const acct = allAccounts.find((a) => Number(a.id) === aout.id);
+      if (!acct) return err(`Account #${aout.id} not found.`);
+      const acctName = String(acct.name ?? `#${aout.id}`);
+      if (acct.is_investment !== true) {
+        return err(`"${acctName}" is not an investment account. A cash sleeve holds the cash inside a brokerage account; record cash in "${acctName}" with manage_transactions instead.`);
+      }
+      const sleeve = await resolveOrCreateCashSleeve(userId, dek, Number(acct.id), args.currency);
+      return text({
+        success: true,
+        data: {
+          holdingId: sleeve.id,
+          currency: sleeve.currency,
+          created: sleeve.created,
+          resolvedAccount: { id: Number(acct.id), name: acctName },
+          message: sleeve.created
+            ? `Created the ${sleeve.currency} cash sleeve (holding #${sleeve.id}) in "${acctName}".`
+            : `"${acctName}" already has a ${sleeve.currency} cash sleeve (holding #${sleeve.id}); nothing created.`,
+        },
+      });
+  }
+
   async function opHoldingUpdate(args: {
     holding?: string;
     holdingId?: number;
@@ -1017,7 +1062,7 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
   registerManageTool(
     server,
     "manage_holdings",
-    "Manage portfolio holdings (positions inside a brokerage account): `op` selects add / update / delete. add: create a position (name + account; optional symbol/currency/isCrypto). update: change name/symbol/currency/isCrypto/note (fuzzy `holding`; moving accounts is REFUSED — use portfolio_record_entry (entry_type: transfer)). delete: TWO-STEP when the holding has transactions/lots (preview counts + token, then commit); a clean holding deletes directly. qty/cost come from transactions, NOT this tool.",
+    "Manage portfolio holdings (positions inside a brokerage account): `op` selects add / add_cash_sleeve / update / delete. add: create a position (name + account; optional symbol/currency/isCrypto). add_cash_sleeve: create a brokerage account's cash sleeve for a currency (returns the existing one if there is one). update: change name/symbol/currency/isCrypto/note (fuzzy `holding`; moving accounts is REFUSED — use portfolio_record_entry (entry_type: transfer)). delete: TWO-STEP when the holding has transactions/lots (preview counts + token, then commit); a clean holding deletes directly. qty/cost come from transactions, NOT this tool.",
     z.discriminatedUnion("op", [
       z.object({
         op: z.literal("add"),
@@ -1025,10 +1070,16 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
         account: z.string().optional().describe("Brokerage account name or alias (fuzzy matched — mistyped/unmatched is REFUSED; 2+ → ambiguous). Pass this OR `account_id`. Uniqueness is scoped per (account, name)."),
         account_id: z.number().int().positive().optional().describe("Brokerage-account FK fast-path — wins over the fuzzy `account` name."),
         symbol: z.string().max(50).optional().describe("Ticker symbol (e.g. 'VEQT.TO', 'BTC')"),
-        currency: supportedCurrencyEnum.optional().describe("ISO 4217 currency (default: parent account's currency). Issue #206: full SUPPORTED_CURRENCIES list."),
+        currency: supportedCurrencyEnum.optional().describe("ISO 4217 currency (default: parent account's currency)."),
         isCrypto: z.boolean().optional().describe("Flag this holding as crypto (default: false)"),
         isCash: z.boolean().optional().describe("Create the canonical per-account, per-currency cash sleeve (Cash <CURRENCY>); idempotent. Do not combine with isCrypto."),
         note: z.string().max(500).optional(),
+      }),
+      z.object({
+        op: z.literal("add_cash_sleeve"),
+        account: z.string().optional().describe("Brokerage account name or alias (fuzzy matched; mistyped/unmatched is REFUSED). Pass this OR `account_id`."),
+        account_id: z.number().int().positive().optional().describe("Brokerage-account FK fast-path; wins over the fuzzy `account` name."),
+        currency: supportedCurrencyEnum.describe("Currency of the cash sleeve (ISO code), e.g. USD."),
       }),
       z.object({
         op: z.literal("update"),
@@ -1037,7 +1088,7 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
         name: z.string().min(1).max(200).optional().describe("New name"),
         symbol: z.string().max(50).optional().describe("New symbol (pass empty string to clear)"),
         account: z.string().optional().describe("REFUSED (issue #99): account moves create stale state. Use portfolio_record_entry (entry_type: transfer) for an in-kind move of shares between accounts."),
-        currency: supportedCurrencyEnum.optional().describe("ISO 4217 currency code (issue #206: full SUPPORTED_CURRENCIES list)."),
+        currency: supportedCurrencyEnum.optional().describe("ISO 4217 currency code."),
         isCrypto: z.boolean().optional(),
         note: z.string().max(500).optional(),
       }),
@@ -1052,6 +1103,8 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
       switch (input.op) {
         case "add":
           return opHoldingAdd(input);
+        case "add_cash_sleeve":
+          return opHoldingAddCashSleeve(input);
         case "update":
           return opHoldingUpdate(input);
         case "delete":
@@ -1118,95 +1171,28 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
     accountId: z.number().int().optional().describe("Scope to one accounts.id; omit for whole-portfolio aggregate"),
   };
   const portfolioReturnsHandler = async ({ period, accountId }: { period?: "1m" | "3m" | "6m" | "ytd" | "1y" | "all"; accountId?: number }) => {
-      const PERIOD_DAYS: Record<string, number | null> = {
-        "1m": 30, "3m": 90, "6m": 180, ytd: -1, "1y": 365, all: null,
-      };
-      const asOfDate = new Date().toISOString().slice(0, 10);
-      const p = period ?? "1y";
-      let from: string;
-      if (p === "ytd") from = `${asOfDate.slice(0, 4)}-01-01`;
-      else {
-        const days = PERIOD_DAYS[p];
-        if (days == null) from = "1900-01-01";
-        else {
-          const d = new Date(`${asOfDate}T00:00:00Z`);
-          d.setUTCDate(d.getUTCDate() - days);
-          from = d.toISOString().slice(0, 10);
-        }
-      }
-
-      const rowsRaw = await q(db, sql`
-        SELECT
-          snap_date AS date,
-          market_value,
-          cost_basis,
-          net_contribution AS contribution,
-          currency,
-          gaps_filled
-        FROM portfolio_snapshots
-        WHERE user_id = ${userId}
-          AND snap_date >= ${from}
-          AND snap_date <= ${asOfDate}
-          AND ${accountId != null ? sql`account_id = ${accountId}` : sql`account_id IS NULL`}
-        ORDER BY snap_date
-      `);
-      const series = (rowsRaw as Array<{
-        date: string;
-        market_value: number;
-        cost_basis: number;
-        contribution: number;
-        currency: string;
-        gaps_filled: boolean;
-      }>).map((r) => ({
-        date: r.date,
-        marketValue: Number(r.market_value),
-        costBasis: Number(r.cost_basis),
-        contribution: Number(r.contribution),
-        gapsFilled: r.gaps_filled,
-      }));
-
-      const { computeTwrr, annualizeReturn } = await import(
-        "../../src/lib/portfolio/performance/twrr"
+      // Same function as the web Performance chart (REST
+      // /api/portfolio/performance), so an assistant and the page agree. New
+      // money is stripped out of both returns there (external-flows.ts).
+      const { computePortfolioReturns } = await import(
+        "../../src/lib/portfolio/performance/returns"
       );
-      const { computeMwrr } = await import(
-        "../../src/lib/portfolio/performance/mwrr"
-      );
-      const { computeNetContributions } = await import(
-        "../../src/lib/portfolio/performance/contributions"
-      );
-
-      const twrr = computeTwrr(
-        series.map((p) => ({
-          date: p.date,
-          marketValue: p.marketValue,
-          contribution: p.contribution,
-        })),
-      );
-      let mwrr: { irr: number; converged: boolean } = { irr: 0, converged: false };
-      if (series.length > 0) {
-        const flows = await computeNetContributions({
-          userId,
-          accountId: accountId ?? null,
-          fromDate: from,
-          toDate: asOfDate,
-        });
-        const startMv = series[0]?.marketValue ?? 0;
-        if (startMv > 0) flows.unshift({ date: from, amount: -startMv });
-        const finalMv = series[series.length - 1]?.marketValue ?? 0;
-        const result = computeMwrr(flows, finalMv, asOfDate);
-        mwrr = { irr: result.irr, converged: result.converged };
-      }
-
-      const periodDays = series.length >= 2
-        ? Math.max(1, Math.round((Date.parse(series[series.length - 1].date) - Date.parse(series[0].date)) / 86400000))
-        : 0;
-      const twrrAnnualized = annualizeReturn(twrr.periodReturn, periodDays);
+      const returns = await computePortfolioReturns({
+        userId,
+        dek,
+        period: period ?? "1y",
+        accountId: accountId ?? null,
+      });
+      const p = returns.period;
+      const { from, series, mwrr } = returns;
+      const asOfDate = returns.to;
+      const twrrAnnualized = returns.twrr.annualized;
+      const twrr = { periodReturn: returns.twrr.period, hadContributions: returns.twrr.hadContributions };
 
       // FINLYNQ-254: divergence sanity flag. TWRR (time-weighted) and MWRR
       // (money-weighted) legitimately differ with flow timing, but a large
-      // spread signals that transfer/FX flows may be mis-stamped in the daily
-      // net_contribution (entering Dietz as performance rather than a pure
-      // flow). Compare the two on the SAME (annualized) basis — mwrr.irr is
+      // spread signals that money moving in or out may be classified as
+      // return (external-flows.ts) or the value series has a hole. Compare the two on the SAME (annualized) basis — mwrr.irr is
       // already annualized — and surface a flag + note when the gap exceeds
       // the threshold, the way gapsFilledDays is surfaced. Only meaningful when
       // the MWRR actually converged.
@@ -1223,7 +1209,7 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
           accountId: accountId ?? null,
           from,
           to: asOfDate,
-          currency: (rowsRaw as Array<{ currency?: string }>)[0]?.currency ?? "USD",
+          currency: returns.currency,
           // FINLYNQ-268: the TWRR/MWRR series is market-based (reads
           // portfolio_snapshots.market_value). `asOf` = the latest snapshot
           // date actually read (may lag today if the cron hasn't run).
@@ -1236,19 +1222,22 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
             hadContributions: twrr.hadContributions,
           },
           mwrr,
-          gapsFilledDays: series.filter((p) => p.gapsFilled).length,
+          // New money over the period (+ in, − out), stripped out of both returns.
+          netNewMoney: returns.netNewMoney,
+          incomeCategoriesResolved: returns.incomeCategoriesResolved,
+          gapsFilledDays: returns.gapsFilledDays,
           divergenceFlag,
           divergenceThreshold: DIVERGENCE_THRESHOLD,
           divergenceAbs,
           divergenceNote: divergenceFlag
-            ? `Annualized TWRR (${(twrrAnnualized * 100).toFixed(1)}%) and MWRR (${(mwrr.irr * 100).toFixed(1)}%) differ by ${((divergenceAbs ?? 0) * 100).toFixed(1)}pp, exceeding the ${(DIVERGENCE_THRESHOLD * 100).toFixed(0)}pp sanity threshold. A large spread can be legitimate (heavy/early flows) but may also indicate transfer or FX-conversion flows mis-stamped in the daily net_contribution series — verify the flagged range.`
+            ? `Annualized TWRR (${(twrrAnnualized * 100).toFixed(1)}%) and MWRR (${(mwrr.irr * 100).toFixed(1)}%) differ by ${((divergenceAbs ?? 0) * 100).toFixed(1)}pp, exceeding the ${(DIVERGENCE_THRESHOLD * 100).toFixed(0)}pp sanity threshold. A large spread can be legitimate (heavy/early flows) but may also mean money moved in or out in a way that is scored as return, or a hole in the value series — verify the flagged range.`
             : null,
         },
       });
   };
   server.tool(
     "get_portfolio_returns",
-    "Compute a portfolio time-series return series. Returns daily market_value + cost_basis, period TWRR (Modified Dietz chained daily), annualized TWRR, and MWRR / XIRR. Distinct capability from get_portfolio_performance (which is per-holding average-cost realized P&L), NOT a newer version of it. Reads `portfolio_snapshots` populated by the nightly cron + admin backfill script. `gapsFilledDays` count flags any range where price_cache or fx_rates fell back to last-known values.",
+    "Compute a portfolio time-series return series. Returns daily market_value + cost_basis, period TWRR (Modified Dietz chained daily), annualized TWRR, and MWRR / XIRR, with new money (transfers, deposits, withdrawals, opening balances, adjustments, Transfer-categorized entries, reinvested income outside Dividends/Interest) stripped out; `netNewMoney` totals it. Distinct capability from get_portfolio_performance (which is per-holding average-cost realized P&L), NOT a newer version of it. Same figures as the Portfolio page chart. `gapsFilledDays` flags days where price or FX data fell back to last-known values.",
     portfolioReturnsSchema,
     portfolioReturnsHandler,
   );
@@ -1556,10 +1545,14 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
         // net_quantity == buyQty - sellQty (no-op). Mirrors
         // get_portfolio_performance_v2 + holdings-value.ts. avgCost/realizedGain
         // stay on the skip-aware buy/sell tallies.
-        const remainingQty = Number(m.net_quantity ?? (buyQty - sellQty));
-        const { avgCost, costBasis, realizedGain } = costMetrics(
-          { buyQty, buyAmt, sellQty, sellAmt, remainingQty },
-          m.holding_id != null ? lotCost?.get(Number(m.holding_id)) : undefined,
+        const netQty = Number(m.net_quantity ?? (buyQty - sellQty));
+        const { remainingQty, avgCost, costBasis, realizedGain } = closeDustPosition(
+          netQty,
+          costMetrics(
+            { buyQty, buyAmt, sellQty, sellAmt, remainingQty: netQty },
+            m.holding_id != null ? lotCost?.get(Number(m.holding_id)) : undefined,
+          ),
+          buyQty > 0 ? buyAmt / buyQty : null,
         );
         const totalReturn = realizedGain + divs; // unrealized excluded (no live prices in MCP)
         const fpDate = m.first_purchase ?? null;
@@ -1841,10 +1834,14 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
         const sellQty = Number(p.sell_qty ?? 0);
         const sellAmt = Number(p.sell_amount ?? 0);
         const divs = Number(p.dividends ?? 0);
-        const remainingQty = Number(p.net_quantity ?? 0);
-        const { avgCost, costBasis, realizedGain } = costMetrics(
-          { buyQty, buyAmt, sellQty, sellAmt, remainingQty },
-          p.holding_id != null ? lotCost?.get(Number(p.holding_id)) : undefined,
+        const netQty = Number(p.net_quantity ?? 0);
+        const { remainingQty, avgCost, costBasis, realizedGain } = closeDustPosition(
+          netQty,
+          costMetrics(
+            { buyQty, buyAmt, sellQty, sellAmt, remainingQty: netQty },
+            p.holding_id != null ? lotCost?.get(Number(p.holding_id)) : undefined,
+          ),
+          buyQty > 0 ? buyAmt / buyQty : null,
         );
         const totalReturn = realizedGain + divs;
         const fpDate = p.first_purchase ?? null;
@@ -2265,8 +2262,8 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
       }
 
       // Position qty = UNSKIPPED net Σ(quantity) — see netQty declaration above.
-      // The simple figures stay on the skip-aware buy/sell tallies.
-      const remainingQty = netQty;
+      // The simple figures stay on the skip-aware buy/sell tallies. A rounding
+      // leftover is closed, as on the Portfolio page (closeDustPosition below).
       // A name can match position rows in several accounts; lot figures are used
       // only when every one of those rows has them.
       const lotCost = await loadLotCostByHolding(userId, dek);
@@ -2279,9 +2276,10 @@ export function registerPortfolioTools(server: McpServer, ctx: PgToolContext) {
       ];
       const analyzedLot = combineLotCost(lotCost, analyzedHoldingIds);
       const costBasisMethod: CostBasisMethod = analyzedLot ? "advanced_lot_allocation" : "simple_average";
-      const { avgCost, costBasis, realizedGain } = costMetrics(
-        { buyQty, buyAmt, sellQty, sellAmt, remainingQty },
-        analyzedLot,
+      const { remainingQty, avgCost, costBasis, realizedGain } = closeDustPosition(
+        netQty,
+        costMetrics({ buyQty, buyAmt, sellQty, sellAmt, remainingQty: netQty }, analyzedLot),
+        buyQty > 0 ? buyAmt / buyQty : null,
       );
       const totalReturn = realizedGain + divAmt; // no live price = no unrealized
       const firstDate = txns[0].date;

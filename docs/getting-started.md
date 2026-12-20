@@ -25,7 +25,7 @@ Want to look around before signing up? Open **[finlynq.com/cloud?demo=1](https:/
 
 ### Prerequisites
 
-- **Node.js** 20 or later
+- **Node.js** 24 or later (the version in `.nvmrc`)
 - **PostgreSQL** 14 or later (a database and a user Finlynq can connect to)
 - **npm** 9 or later
 - A modern browser (Chrome, Firefox, Safari, Edge)
@@ -87,6 +87,19 @@ Finlynq accounts use a **username and password**. Email is optional.
 | **Password** | Required | At least **12 characters**. Mix at least three of: lowercase, uppercase, digits, symbols — or use a passphrase of 16+ characters. Very common passwords are rejected. |
 
 To sign in later, use the **Sign In** tab and enter either your username **or** your email, plus your password.
+
+### Turning off sign-up on your own server
+
+If your server is reachable from the internet (so your phone or an AI assistant can connect), anyone who finds the address could create an account on it. Once your own account exists, set `ALLOW_REGISTRATION=false` in `.env` and restart:
+
+- The **Create Account** tab and the one-click demo link disappear from the sign-in page, and the sign-up API answers 403.
+- Existing users sign in as before, and AI assistants still connect over OAuth (that registers the assistant, not a new person).
+
+Remove the line, or set it to `true`, to open sign-up again.
+
+### What's New and updates
+
+The **What's New** page lists the release notes for the version your server runs. To tell you when a newer version is out, the server asks GitHub for the latest release at most every 6 hours; nothing about your install is sent. On an offline server, set `PF_UPDATE_CHECK=false` in `.env` and restart to skip that check. To update, run `docker compose pull` and `docker compose up -d`.
 
 ### Important: your password protects your data
 

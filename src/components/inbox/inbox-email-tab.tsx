@@ -28,7 +28,9 @@ import {
 import { Trash2, RefreshCw, Mail, Wand2 } from "lucide-react";
 import { safeAccountName, safeName } from "@/lib/safe-name";
 import { formatCurrency } from "@/lib/currency";
+import { buildTxDrillUrl } from "@/lib/transactions/drill-url";
 import { EmailRuleDialog } from "./email-rule-dialog";
+import { intlTag } from "@/lib/i18n/format-locale";
 
 type Action =
   | "pending"
@@ -82,6 +84,15 @@ interface EmailInboxDetail {
   sourceKind: "attachment" | "body";
   candidate?: BodyCandidate | null;
   signals?: BodySignals | null;
+  /** A rule matched this waiting email; why it wasn't recorded. */
+  heldByRule?: {
+    ruleId: number;
+    ruleName: string;
+    mode: "auto" | "review";
+    accountId: number;
+    canRecord: boolean;
+    duplicate: { transactionId: number; date: string; amount: number; payee: string | null } | null;
+  } | null;
 }
 
 interface AccountOpt {
@@ -114,6 +125,8 @@ export function InboxEmailTab() {
   const [categories, setCategories] = useState<CategoryOpt[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Booked, but the sign is unusual for the category (advisory, 2026-10-15).
+  const [notice, setNotice] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   const [detail, setDetail] = useState<EmailInboxDetail | null>(null);
   const [acting, setActing] = useState(false);
@@ -219,6 +232,7 @@ export function InboxEmailTab() {
           return;
         }
         setDupPrompt(null);
+        setNotice(b.warning ? `Recorded. ${b.warning}` : null);
         setOpenId(null);
         setDetail(null);
         await load();
@@ -229,6 +243,40 @@ export function InboxEmailTab() {
       }
     },
     [pickAccount, pickCategory, editAmount, editDate, editPayee, items, load],
+  );
+
+  // Record with the rule that matched the email (its account, category,
+  // payee rename…). `force` books it over a possible-duplicate hold.
+  const recordWithRule = useCallback(
+    async (id: string, force: boolean) => {
+      setActing(true);
+      try {
+        const res = await fetch(`/api/import/email-inbox/${id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "record_rule", force }),
+        });
+        const b = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(b.code ? `${b.error} (${b.code})` : (b.error ?? `HTTP ${res.status}`));
+        }
+        if (b.action === "possible_duplicate") {
+          // Held after all: reload the detail so the hold and its button show.
+          const d = await fetch(`/api/import/email-inbox/${id}`);
+          if (d.ok) setDetail(await d.json());
+          return;
+        }
+        setNotice(b.warning ? `Recorded. ${b.warning}` : null);
+        setOpenId(null);
+        setDetail(null);
+        await load();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setActing(false);
+      }
+    },
+    [load],
   );
 
   const discard = useCallback(
@@ -294,6 +342,11 @@ export function InboxEmailTab() {
           {error}
         </div>
       )}
+      {notice && (
+        <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 whitespace-pre-line dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-200">
+          {notice}
+        </div>
+      )}
 
       {loading ? (
         <p className="text-sm text-muted-foreground">Loading…</p>
@@ -320,7 +373,7 @@ export function InboxEmailTab() {
                   <div className="flex items-center gap-3">
                     <button
                       type="button"
-                      className="min-w-0 flex-1 text-left"
+                      className="min-w-0 flex-1 text-start"
                       onClick={() => void openRow(it.id)}
                     >
                       <div className="flex items-center gap-2">
@@ -334,12 +387,12 @@ export function InboxEmailTab() {
                       <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
                         <span className="truncate">{it.fromAddress || "(unknown sender)"}</span>
                         <span>·</span>
-                        <span>{new Date(it.receivedAt).toLocaleDateString()}</span>
+                        <span>{new Date(it.receivedAt).toLocaleDateString(intlTag(null))}</span>
                         {it.nextPurgeAt && (
                           <>
                             <span>·</span>
                             <span title="When this email is automatically deleted, based on your retention setting">
-                              purges {new Date(it.nextPurgeAt).toLocaleDateString()}
+                              purges {new Date(it.nextPurgeAt).toLocaleDateString(intlTag(null))}
                             </span>
                           </>
                         )}
@@ -350,6 +403,12 @@ export function InboxEmailTab() {
                               {formatCurrency(it.candidate.amount, it.candidate.currency)}
                             </span>
                             <span className="truncate">{it.candidate.payee}</span>
+                          </>
+                        )}
+                        {it.action === "needs_review" && it.matchedRuleId != null && (
+                          <>
+                            <span>·</span>
+                            <span className="text-amber-700 dark:text-amber-300">rule matched</span>
                           </>
                         )}
                       </div>
@@ -405,7 +464,7 @@ export function InboxEmailTab() {
                               <span className="font-medium">
                                 {formatCurrency(detail.candidate.amount, detail.candidate.currency)}
                               </span>
-                              <span className="ml-2 text-xs text-muted-foreground">
+                              <span className="ms-2 text-xs text-muted-foreground">
                                 {detail.candidate.amount < 0 ? "outflow" : "inflow"}
                                 {detail.signals && !detail.signals.signExplicit ? " · sign assumed" : ""}
                                 {detail.candidate.last4 ? ` · card ending ${detail.candidate.last4}` : ""}
@@ -417,12 +476,12 @@ export function InboxEmailTab() {
                             <span>
                               {detail.candidate.date}
                               {detail.signals?.usedFallbackDate && (
-                                <span className="ml-2 text-xs text-muted-foreground">
+                                <span className="ms-2 text-xs text-muted-foreground">
                                   · from received date (none in body)
                                 </span>
                               )}
                               {detail.signals?.dateAmbiguous && (
-                                <span className="ml-2 text-xs text-muted-foreground">· ambiguous DD/MM</span>
+                                <span className="ms-2 text-xs text-muted-foreground">· ambiguous DD/MM</span>
                               )}
                             </span>
                           </div>
@@ -444,7 +503,7 @@ export function InboxEmailTab() {
                             return (
                               <div className="mt-1.5 border-t pt-1.5 text-xs text-amber-700 dark:text-amber-300">
                                 <span className="font-medium">Why this needs review:</span>
-                                <ul className="ml-4 list-disc">
+                                <ul className="ms-4 list-disc">
                                   {reasons.map((r) => (
                                     <li key={r}>{r}</li>
                                   ))}
@@ -466,6 +525,76 @@ export function InboxEmailTab() {
                           )}
                         </div>
                       )}
+
+                      {canRecord && detail?.heldByRule && (() => {
+                        const h = detail.heldByRule;
+                        if (!h) return null;
+                        const acct = accounts.find((a) => a.id === h.accountId);
+                        if (h.duplicate) {
+                          const d = h.duplicate;
+                          const ccy = acct?.currency ?? detail.candidate?.currency ?? "USD";
+                          return (
+                            <div className="rounded-md border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+                              <p>
+                                Rule &ldquo;{h.ruleName}&rdquo; matched, but this wasn&apos;t recorded:
+                                it looks like a duplicate of{" "}
+                                <a
+                                  href={buildTxDrillUrl({ id: String(d.transactionId) })}
+                                  className="font-medium underline"
+                                >
+                                  {d.payee || `transaction #${d.transactionId}`}{" "}
+                                  {formatCurrency(d.amount, ccy)} on {d.date}
+                                </a>
+                                {acct ? ` in ${safeAccountName(acct)}` : ""}. Only the amount and a
+                                date within 4 days are compared, so a separate purchase of the same
+                                amount is held too.
+                              </p>
+                              <div className="mt-2 flex gap-2">
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => void recordWithRule(it.id, true)}
+                                  disabled={acting}
+                                >
+                                  Record anyway
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() => void discard(it.id)}
+                                  disabled={acting}
+                                >
+                                  Discard
+                                </Button>
+                              </div>
+                            </div>
+                          );
+                        }
+                        return (
+                          <div className="rounded-md border p-2.5 text-xs text-muted-foreground">
+                            <p>
+                              Rule &ldquo;{h.ruleName}&rdquo; matched.{" "}
+                              {!h.canRecord
+                                ? "It has no category, so it can't record on its own: pick one below."
+                                : h.mode === "review"
+                                  ? "It's set to wait for your click."
+                                  : "It wasn't recorded automatically."}
+                            </p>
+                            {h.canRecord && (
+                              <div className="mt-2">
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => void recordWithRule(it.id, false)}
+                                  disabled={acting}
+                                >
+                                  Record with this rule
+                                </Button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       {canRecord && (
                         <div className="flex flex-wrap items-end gap-2">

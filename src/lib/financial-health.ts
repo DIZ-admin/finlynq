@@ -33,7 +33,7 @@
  * Queries are over plaintext columns (`categories.type`, `accounts.type`,
  * `accounts.group`, `accounts.is_investment`, `transactions.amount`,
  * `transactions.date`, `transactions.currency`, `accounts.currency`,
- * `budgets.amount`, `budgets.month`) — no DEK required to SCORE.
+ * the budget month model) — no DEK required to SCORE.
  *
  * `dek` IS used (2026-08-27): the money totals value investment accounts at
  * market through the shared `applyInvestmentMarketOverlay`, which needs the DEK
@@ -43,11 +43,14 @@
  * identical on every surface.
  */
 
+import { loadBudgetMonth } from "./budgets/load-month";
+import { spendingUnits } from "./budgets/month-units";
+import { liabilityOwed } from "./reports/liability-owed";
 import { sql } from "drizzle-orm";
 import { calculateAgeOfMoney } from "./age-of-money";
 import { getRate } from "./fx-service";
 import { tagAmount, type TaggedAmount } from "../../mcp-server/currency-tagging";
-import { isCashGroup } from "./accounts/groups";
+import { countsTowardEmergencyFund, emergencyFundAutomatic } from "./accounts/emergency-fund";
 import { applyInvestmentMarketOverlay } from "./accounts/investment-balance-overlay";
 import { getHoldingsValueByAccount, verifyHoldingDecryptHealth } from "./holdings-value";
 import {
@@ -108,6 +111,22 @@ export type NetWorthTrendDetail = {
   descriptor: string;
 };
 
+/**
+ * A server-built sentence as a message key under `serverText.health`
+ * (messages/en.json), so a non-English UI can render it translated (the Action
+ * Center pattern, docs/localization.md "Text the server writes"). `values` are
+ * plain ICU arguments; a `pct` value is a bare number the client shows as a
+ * percentage. `caveat` is a second key the sentence is wrapped in
+ * (`{detail}` argument). The English `detail` / `netWorthNote` strings stay
+ * as they are. Only sent when the caller asks (`withText`), so the MCP tool's
+ * output is unchanged.
+ */
+export type HealthText = {
+  key: string;
+  values?: Record<string, string | number>;
+  caveat?: string;
+};
+
 export type HealthComponent = {
   name: string;
   score: number;
@@ -116,12 +135,16 @@ export type HealthComponent = {
   detail: string;
   /** Structured detail (only Net Worth Trend today). MCP-surface field. */
   detailRich?: NetWorthTrendDetail;
+  /** `detail` as a message key (web UI only, `withText`). */
+  detailText?: HealthText;
 };
 
 export type HealthExclusion = {
   name: string;
   reason: string;
   detail: string;
+  /** `detail` as a message key (web UI only, `withText`). */
+  detailText?: HealthText;
 };
 
 export type HealthTotals = {
@@ -136,6 +159,18 @@ export type HealthTotals = {
   avgMonthlyExpenses3m: TaggedAmount;
   ageOfMoneyDays: number;
   ageOfMoneyTrendDays: number;
+};
+
+/** One asset account as the emergency fund sees it (GH #477), balance in the reporting currency. */
+export type EmergencyFundAccountRow = {
+  accountId: number;
+  balance: number;
+  counted: boolean;
+  /** What "automatic" would do for this account. */
+  automatic: boolean;
+  /** The stored setting: null = automatic. */
+  setting: boolean | null;
+  archived: boolean;
 };
 
 export type HealthPayload = {
@@ -168,6 +203,14 @@ export type HealthPayload = {
    */
   netWorthBasis: "market" | "ledger";
   netWorthNote?: string;
+  /** `netWorthNote` as a message key (web UI only, `withText`). */
+  netWorthNoteText?: HealthText;
+  /**
+   * GH #477: every asset account with whether it counts toward the emergency
+   * fund, so the dashboard picker can show and change it. No names (they are
+   * encrypted); the page joins them from /api/accounts.
+   */
+  emergencyFund: { accounts: EmergencyFundAccountRow[]; monthlyExpenses: number };
 };
 
 export type CalculateFinancialHealthArgs = {
@@ -183,6 +226,12 @@ export type CalculateFinancialHealthArgs = {
    */
   dek: Buffer | null;
   reportingCurrency: string;
+  /**
+   * Also return each English sentence as a message key (`detailText`,
+   * `netWorthNoteText`) for the translated web UI. Off by default so the MCP
+   * tool, which returns the whole payload, is unchanged.
+   */
+  withText?: boolean;
 };
 
 function gradeFor(score: number): HealthPayload["grade"] {
@@ -202,7 +251,7 @@ function gradeFor(score: number): HealthPayload["grade"] {
 export async function calculateFinancialHealth(
   args: CalculateFinancialHealthArgs,
 ): Promise<HealthPayload> {
-  const { db, userId, dek, reportingCurrency } = args;
+  const { db, userId, dek, reportingCurrency, withText = false } = args;
   const reporting = reportingCurrency.toUpperCase();
 
   const now = new Date();
@@ -230,7 +279,7 @@ export async function calculateFinancialHealth(
     SELECT TO_CHAR(t.date::date, 'YYYY-MM') AS month, c.type AS cat_type,
            COALESCE(t.currency, a.currency) AS currency,
            SUM(t.amount) AS total
-    FROM transactions t
+    FROM transaction_category_flows t
     LEFT JOIN categories c ON t.category_id = c.id
     LEFT JOIN accounts a ON a.id = t.account_id
     WHERE t.user_id = ${userId} AND t.date >= ${threeStart} AND c.type IN ('E','I')
@@ -253,6 +302,10 @@ export async function calculateFinancialHealth(
     totalIncome > 0
       ? `${Math.round(((totalIncome - totalExpenses) / totalIncome) * 100)}% savings rate`
       : "No income data";
+  const savingsRateText: HealthText =
+    totalIncome > 0
+      ? { key: "savingsRate", values: { pct: Math.round(((totalIncome - totalExpenses) / totalIncome) * 100) } }
+      : { key: "noIncome" };
 
   // ── 2. Debt-to-Income (trailing 12 months) ─────────────────────────────
   // Issue #235: annualizing 3-month income distorts in months with skewed
@@ -271,7 +324,7 @@ export async function calculateFinancialHealth(
   const incomeRows = asRows(await db.execute(sql`
     SELECT COALESCE(t.currency, a.currency) AS currency,
            SUM(t.amount) AS total
-    FROM transactions t
+    FROM transaction_category_flows t
     LEFT JOIN categories c ON t.category_id = c.id
     LEFT JOIN accounts a ON a.id = t.account_id
     WHERE t.user_id = ${userId} AND t.date >= ${twelveStart}
@@ -289,8 +342,8 @@ export async function calculateFinancialHealth(
   const loanRows = asRows(await db.execute(sql`
     SELECT id, account_id, currency, principal, annual_rate, term_months,
            start_date, payment_amount, payment_frequency, extra_payment,
-           residual_value, manual_schedule, interest_overrides,
-           interest_method, interest_amount
+           residual_value, manual_schedule, interest_overrides, payment_overrides,
+           interest_method, interest_amount, payment_count
     FROM loans
     WHERE user_id = ${userId}
   `)) as Array<Record<string, unknown>>;
@@ -467,6 +520,12 @@ export async function calculateFinancialHealth(
       : debtPayments12m === 0
         ? "No debt payments (12m)"
         : "No income data (12m)";
+  const dtiText: HealthText =
+    dtiRatio !== null
+      ? { key: "debtToIncome", values: { pct: Math.round(dtiRatio * 100) } }
+      : debtPayments12m === 0
+        ? { key: "noDebtPayments12m" }
+        : { key: "noIncome12m" };
 
   // ── 3. Emergency Fund + 4. Net Worth Trend (account-balance roll-up) ──
   //
@@ -483,12 +542,21 @@ export async function calculateFinancialHealth(
   // reading C$589,864 on identical data — a six-figure gap that was entirely
   // unrealized investment gains this calculator could not see.
   const balances = asRows(await db.execute(sql`
-    SELECT a.id, a.type, a."group", a.currency, a.is_investment,
+    SELECT a.id, a.type, a."group", a.currency, a.is_investment, a.emergency_fund, a.archived,
            COALESCE(SUM(t.amount), 0) AS balance
     FROM accounts a LEFT JOIN transactions t ON a.id = t.account_id AND t.user_id = ${userId}
     WHERE a.user_id = ${userId}
-    GROUP BY a.id, a.type, a."group", a.currency, a.is_investment
-  `)) as Array<{ id: number | string; type: string; group: string; currency: string | null; is_investment: boolean | null; balance: number | string }>;
+    GROUP BY a.id, a.type, a."group", a.currency, a.is_investment, a.emergency_fund, a.archived
+  `)) as Array<{
+    id: number | string;
+    type: string;
+    group: string;
+    currency: string | null;
+    is_investment: boolean | null;
+    emergency_fund: boolean | null;
+    archived: boolean | null;
+    balance: number | string;
+  }>;
 
   // The overlay is DEK-gated by construction: with `dek == null` (a `pf_` MCP
   // API key) it never prices — an undecryptable symbol would be valued at
@@ -511,6 +579,7 @@ export async function calculateFinancialHealth(
 
   let totalLiabilities = 0;
   let liquidAssets = 0;
+  const emergencyFundAccounts: EmergencyFundAccountRow[] = [];
   for (let i = 0; i < balances.length; i++) {
     const b = balances[i];
     const fx = await fxFor(String(b.currency ?? reporting));
@@ -518,11 +587,24 @@ export async function calculateFinancialHealth(
     // returns their ledger balance unchanged — these two totals are unaffected
     // by the market pass, and only net worth below actually moves.
     const converted = (marked.rows[i]?.balance ?? Number(b.balance)) * fx;
-    if (b.type === "L") totalLiabilities += Math.abs(converted);
+    // GH #433: a liability in credit reduces what is owed, never adds to it.
+    if (b.type === "L") totalLiabilities += liabilityOwed(converted);
     if (b.type === "A") {
-      if (b.is_investment !== true && isCashGroup(b.group)) {
-        liquidAssets += converted;
-      }
+      // GH #477: the account's own "Counts toward emergency fund" setting
+      // decides; unset = the old rule (non-investment, cash group). An
+      // investment account the user includes counts at market value (the
+      // overlay above already priced it).
+      const ef = { type: b.type, group: b.group, isInvestment: b.is_investment, emergencyFund: b.emergency_fund ?? null };
+      const counted = countsTowardEmergencyFund(ef);
+      if (counted) liquidAssets += converted;
+      emergencyFundAccounts.push({
+        accountId: Number(b.id),
+        balance: Math.round(converted * 100) / 100,
+        counted,
+        automatic: emergencyFundAutomatic(ef),
+        setting: ef.emergencyFund,
+        archived: b.archived === true,
+      });
     }
   }
 
@@ -544,6 +626,10 @@ export async function calculateFinancialHealth(
     avgMonthlyExpenses > 0
       ? `${(liquidAssets / avgMonthlyExpenses).toFixed(1)} months covered`
       : "No expense data";
+  const emergencyText: HealthText =
+    avgMonthlyExpenses > 0
+      ? { key: "monthsCovered", values: { months: (liquidAssets / avgMonthlyExpenses).toFixed(1) } }
+      : { key: "noExpenseData" };
 
   // ── 4. Net Worth Trend (3-month delta) ─────────────────────────────────
   const ninetyDaysAgo = new Date(now.getTime() - 90 * 86400000);
@@ -612,30 +698,31 @@ export async function calculateFinancialHealth(
     : nwDirection === "flat"
       ? "Flat over the last 3 months"
       : `${nwDirection === "up" ? "Up" : "Down"} ${Math.abs(nwMagnitudePct).toFixed(1)}% over the last 3 months`;
+  const nwText: HealthText = insufficientHistory
+    ? { key: "notEnoughHistory" }
+    : nwDirection === "flat"
+      ? { key: "flat3m" }
+      : { key: nwDirection === "up" ? "up3m" : "down3m", values: { pct: Math.abs(nwMagnitudePct).toFixed(1) } };
   // Score: -10% magnitude → 0, +10% → 100, flat → 50.
   const nwScore = insufficientHistory ? 0 : Math.min(100, Math.max(0, 50 + nwMagnitudePct * 5));
 
   // ── 5. Budget Adherence (current month) ────────────────────────────────
-  const budgetsData = asRows(await db.execute(sql`
-    SELECT b.id, b.amount AS budget,
-           COALESCE(ABS(SUM(CASE WHEN t.date >= ${currentMonth + "-01"} AND t.date <= ${currentMonth + "-31"} THEN t.amount ELSE 0 END)), 0) AS spent
-    FROM budgets b
-    JOIN categories c ON b.category_id = c.id AND c.user_id = ${userId}
-    LEFT JOIN transactions t ON t.category_id = c.id AND t.user_id = ${userId}
-    WHERE b.month = ${currentMonth} AND b.user_id = ${userId}
-    GROUP BY b.id, b.amount
-  `)) as Array<{ budget: number | string; spent: number | string }>;
-
-  const budgetOnTrackCount = budgetsData.filter(
-    (b) => Number(b.spent) <= Math.abs(Number(b.budget)),
-  ).length;
-  const budgetScore = budgetsData.length > 0 ? (budgetOnTrackCount / budgetsData.length) * 100 : 0;
-  const budgetDetail =
-    budgetsData.length > 0 ? `${budgetOnTrackCount}/${budgetsData.length} on track` : "No budgets set";
+  // The month model the Budgets page shows (GH #509 phase 1): a category
+  // group or attribute value budgeted as one line is one budget, rollover is
+  // included, and accounts set to count as debt payments or not at all are
+  // left out. Names are not used, so no DEK is needed to score.
+  const units = spendingUnits(await loadBudgetMonth(userId, null, currentMonth, reporting));
+  const budgetOnTrackCount = units.filter((u) => u.left >= -0.005).length;
+  const budgetScore = units.length > 0 ? (budgetOnTrackCount / units.length) * 100 : 0;
+  const budgetDetail = units.length > 0 ? `${budgetOnTrackCount}/${units.length} on track` : "No budgets set";
+  const budgetText: HealthText =
+    units.length > 0 ? { key: "onTrack", values: { onTrack: budgetOnTrackCount, total: units.length } } : { key: "noBudgets" };
+  const budgetsData = units;
 
   // ── 6. Age of Money (FIFO income-to-expense matching) ──────────────────
   let aomScore = 50;
   let aomDetail = "Insufficient data";
+  let aomText: HealthText = { key: "insufficientData" };
   let aomAgeDays = 0;
   let aomTrend = 0;
   try {
@@ -647,6 +734,10 @@ export async function calculateFinancialHealth(
       aomDetail = `${aom.ageInDays} days`;
       if (aom.trend > 0) aomDetail += ` (+${aom.trend}d trend)`;
       else if (aom.trend < 0) aomDetail += ` (${aom.trend}d trend)`;
+      aomText =
+        aom.trend !== 0
+          ? { key: "daysWithTrend", values: { days: aom.ageInDays, trend: aom.trend > 0 ? `+${aom.trend}` : String(aom.trend) } }
+          : { key: "days", values: { days: aom.ageInDays } };
     }
   } catch {
     // Keep defaults (50/insufficient) on calculator failure.
@@ -660,6 +751,7 @@ export async function calculateFinancialHealth(
     weightCanonical: number;
     detail: string;
     detailRich?: NetWorthTrendDetail;
+    detailText: HealthText;
     excluded: boolean;
     excludeReason?: string;
   };
@@ -670,6 +762,7 @@ export async function calculateFinancialHealth(
       scoreRaw: savingsRateScore,
       weightCanonical: HEALTH_WEIGHTS.savingsRate,
       detail: savingsRateDetail,
+      detailText: savingsRateText,
       excluded: false,
     },
     {
@@ -679,6 +772,7 @@ export async function calculateFinancialHealth(
       detail: !dtiReliable
         ? `${dtiDetail} — card payments above the balance carried are counted as spending, not debt service`
         : dtiDetail,
+      detailText: !dtiReliable ? { ...dtiText, caveat: "dtiCaveat" } : dtiText,
       excluded: false,
       excludeReason: undefined,
     },
@@ -687,6 +781,7 @@ export async function calculateFinancialHealth(
       scoreRaw: emergencyScore,
       weightCanonical: HEALTH_WEIGHTS.emergencyFund,
       detail: emergencyDetail,
+      detailText: emergencyText,
       excluded: false,
     },
     {
@@ -695,6 +790,7 @@ export async function calculateFinancialHealth(
       weightCanonical: HEALTH_WEIGHTS.netWorthTrend,
       detail: nwDescriptor,
       detailRich: { direction: nwDirection, magnitudePct: nwMagnitudePct, descriptor: nwDescriptor },
+      detailText: nwText,
       excluded: insufficientHistory,
       excludeReason: insufficientHistory ? "insufficient_history" : undefined,
     },
@@ -703,6 +799,7 @@ export async function calculateFinancialHealth(
       scoreRaw: budgetScore,
       weightCanonical: HEALTH_WEIGHTS.budgetAdherence,
       detail: budgetDetail,
+      detailText: budgetText,
       excluded: budgetsData.length === 0,
       excludeReason: budgetsData.length === 0 ? "no_budgets" : undefined,
     },
@@ -711,6 +808,7 @@ export async function calculateFinancialHealth(
       scoreRaw: aomScore,
       weightCanonical: HEALTH_WEIGHTS.ageOfMoney,
       detail: aomDetail,
+      detailText: aomText,
       excluded: aomExcluded,
       excludeReason: aomExcluded ? "insufficient_data" : undefined,
     },
@@ -735,6 +833,7 @@ export async function calculateFinancialHealth(
         weightedRaw,
       };
       if (c.detailRich) out.detailRich = c.detailRich;
+      if (withText) out.detailText = c.detailText;
       return out;
     });
 
@@ -747,6 +846,7 @@ export async function calculateFinancialHealth(
       name: c.name,
       reason: c.excludeReason ?? "excluded",
       detail: c.detail,
+      ...(withText ? { detailText: c.detailText } : {}),
     }));
 
   const components: HealthComponent[] = kept.map(({ weightedRaw: _wr, ...rest }) => rest);
@@ -772,6 +872,10 @@ export async function calculateFinancialHealth(
     dti: { pct: dtiPct, reliable: dtiReliable },
     netWorthBasis,
     netWorthNote: marked.note,
+    ...(withText && marked.note
+      ? { netWorthNoteText: { key: marked.decryptionFailed ? "noteDecryptFailed" : "noteNoKey" } }
+      : {}),
+    emergencyFund: { accounts: emergencyFundAccounts, monthlyExpenses: Math.round(avgMonthlyExpenses * 100) / 100 },
     totals: {
       totalIncome3m: tagAmount(totalIncome, reporting, "reporting"),
       totalExpenses3m: tagAmount(totalExpenses, reporting, "reporting"),

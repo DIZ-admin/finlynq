@@ -23,6 +23,7 @@ import {
   SUPPORTED_CURRENCIES,
   isCryptoCurrency,
   isMetalCurrency,
+  isReportableCurrency,
 } from "@/lib/fx/supported-currencies";
 
 export type RateSource = "yahoo" | "coingecko" | "stooq" | "override" | "stale" | "fallback";
@@ -84,10 +85,17 @@ const FALLBACK_CURRENCY_SET = new Set<string>(); // populated below after FALLBA
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const FX_MIN_DATE = "1970-01-01";
 
+// Accepts the FX-engine set (SUPPORTED_CURRENCIES: fiat + crypto + metals) AND
+// every currency a user can report in (REPORTABLE_FIAT_CURRENCIES, 146). Before
+// GH #397 only the first, so the MCP FX tools (get_fx_rate, convert_amount,
+// manage_fx_overrides) refused UZS while the app let users report in it, and
+// the override tool could not repair a bad UZS rate. This is a CURRENCY
+// check, not the ticker-vs-cash classification, so the reportable list is
+// safe here (the two lists stay separate everywhere else).
 export function validateCurrencyCode(code: string): string {
   const c = (code ?? "").trim().toUpperCase();
   if (!c) throw new Error("currency required");
-  if (!SUPPORTED_CURRENCY_SET.has(c) && !FALLBACK_CURRENCY_SET.has(c)) {
+  if (!SUPPORTED_CURRENCY_SET.has(c) && !FALLBACK_CURRENCY_SET.has(c) && !isReportableCurrency(c)) {
     throw new Error(`unknown currency: ${c}`);
   }
   return c;
@@ -199,6 +207,26 @@ function markFxFetchMiss(code: string): void {
   );
 }
 
+// Historical misses get their own key (2026-11-07). Sharing the live one meant
+// a refused lookup for an old date (a half-typed Reports date like 0002-01-01)
+// stopped TODAY's rate for that currency for 10 minutes, which prod's journal
+// showed for HKD and CNY. A historical lookup still honours a live miss (the
+// upstream is down for both).
+const fxHistoryMissKey = (code: string): string => `${code}@history`;
+
+// The historical window reaches 7 days back (see fetchYahooChartRateToUsd), and
+// Yahoo answers 400 to one that starts before 1970, so the first date worth
+// asking about is 1970-01-08. The Reports "All Time" preset asks for 1970-01-01.
+const FX_FIRST_FETCHABLE_DATE = "1970-01-08";
+
+function markFxHistoryMiss(code: string, date: string): void {
+  fxNegativeCache.set(fxHistoryMissKey(code), Date.now() + FX_NEGATIVE_TTL_MS);
+
+  console.warn(
+    `[fx-service] historical rate fetch for "${code}" on ${date} failed/timed out — falling back to nearest cached rate, skipping historical fetches for ${FX_NEGATIVE_TTL_MS / 60000}m`,
+  );
+}
+
 // ─── Yahoo Finance fetch ────────────────────────────────────────────────
 
 // Yahoo front-month metal-futures tickers. stooq.com retired its free CSV
@@ -288,14 +316,23 @@ async function fetchYahooChartRateToUsd(symbol: string, date: string): Promise<n
       // indexed by the timestamp[] array. Pick the latest close <= the requested date.
       return latestPositiveClose(result, new Date(`${date}T23:59:59Z`).getTime());
     }
-    // Latest branch — meta.regularMarketPrice is normally correct here, but Yahoo
-    // rounds it to 4dp, so any currency worth < 0.00005 USD (VND, LBP…) reports a
-    // literal 0.0 and would otherwise be treated as an outright fetch failure —
-    // negative-cached every 10 min, forever, since it can never succeed. Fall back
-    // to the full-precision close[] before giving up.
+    // Latest branch — read the full-precision close[] FIRST. Yahoo rounds
+    // meta.regularMarketPrice to 4 decimal places for every currency quote, and
+    // has since the first live rate we stored (May 2026): IDR (≈0.0000554 USD)
+    // and UZS (≈0.0000834) came back as 0.0001, i.e. 80% and 20% too high, and
+    // VND (≈0.000038) as a literal 0.0. close[] carries the same quote unrounded
+    // and is what the historical branch above has always read. meta is kept only
+    // as a fallback for a payload whose close[] is empty.
+    const close = latestPositiveClose(result);
+    if (close != null) return close;
     const rate = result.meta?.regularMarketPrice;
-    if (typeof rate === "number" && rate > 0) return rate;
-    return latestPositiveClose(result);
+    // close[] is empty on a day with no bar yet (seen for UZS on a Monday just
+    // after 00:00 UTC, 2026-11-23). For a small currency meta is then the
+    // rounded 0.0001, never the real rate: refuse it, so the lookup falls back
+    // to the last good stored rate instead of serving and storing a 20% error
+    // (and asking Yahoo again on every lookup, since findCached skips the row).
+    if (typeof rate === "number" && isRoundedSmallRate(rate)) return null;
+    return typeof rate === "number" && rate > 0 ? rate : null;
   } catch {
     return null;
   }
@@ -373,6 +410,20 @@ async function findOverride(
 
 // ─── Cache lookup + write ───────────────────────────────────────────────
 
+/**
+ * A cached rate under 0.001 USD that sits exactly on 4 decimal places is
+ * Yahoo's rounded `meta.regularMarketPrice` (0.0001 for IDR/UZS, 0.0003 for
+ * COP…), never a real close — those carry full float precision. Such a row was
+ * written by the live branch before it read close[] (GH #397); treat it as a
+ * miss so it is refetched and overwritten. This also heals a row the OLD code
+ * wrote between the cleanup migration and the restart in a deploy.
+ */
+export function isRoundedSmallRate(rate: number): boolean {
+  if (!(rate > 0 && rate < 0.001)) return false;
+  const scaled = rate * 10_000;
+  return Math.abs(scaled - Math.round(scaled)) < 1e-9;
+}
+
 async function findCached(
   currency: string,
   date: string
@@ -382,7 +433,9 @@ async function findCached(
     .from(schema.fxRates)
     .where(and(eq(schema.fxRates.currency, currency), eq(schema.fxRates.date, date)))
     .limit(1);
-  if (exact[0]) return { rate: exact[0].rateToUsd, effectiveDate: exact[0].date };
+  if (exact[0] && !isRoundedSmallRate(exact[0].rateToUsd)) {
+    return { rate: exact[0].rateToUsd, effectiveDate: exact[0].date };
+  }
   return null;
 }
 
@@ -402,9 +455,20 @@ async function findNearestCached(
       )
     )
     .orderBy(desc(schema.fxRates.date))
-    .limit(1);
-  if (row[0]) return { rate: row[0].rateToUsd, effectiveDate: row[0].date };
-  return null;
+    .limit(10);
+  return pickNearestUsable(row);
+}
+
+/**
+ * The newest row that is not a rounded Yahoo rate (see isRoundedSmallRate).
+ * Rows arrive newest first. A rounded row for today must not become the
+ * "last good rate" the fallback serves.
+ */
+export function pickNearestUsable(
+  rows: Array<{ rateToUsd: number; date: string }>,
+): { rate: number; effectiveDate: string } | null {
+  const usable = rows.find((r) => !isRoundedSmallRate(r.rateToUsd));
+  return usable ? { rate: usable.rateToUsd, effectiveDate: usable.date } : null;
 }
 
 async function writeCached(
@@ -481,7 +545,14 @@ export async function getRateToUsdDetailed(
   //    every request — we fall through to the most-recent cached rate (step 4).
   let fetched: number | null = null;
   let liveSource: "yahoo" | "coingecko" | "stooq" = "yahoo";
-  if (!isFxNegativelyCached(code)) {
+  const historical = date < todayISO();
+  // No provider has rates before 1970 (Yahoo answers 400), so don't ask.
+  const tooOld = historical && date < FX_FIRST_FETCHABLE_DATE;
+  const skipFetch =
+    tooOld ||
+    isFxNegativelyCached(code) ||
+    (historical && isFxNegativelyCached(fxHistoryMissKey(code)));
+  if (!skipFetch) {
     if (isCryptoCurrency(code)) {
       fetched = await fetchCryptoRateToUsd(code);
       liveSource = "coingecko";
@@ -495,7 +566,10 @@ export async function getRateToUsdDetailed(
     // A null result means the upstream is down/timed out (NOT a clean "no data"
     // for a real symbol — those still null but are rare). Negative-cache so the
     // next lookup skips the slow path and serves the nearest cached rate.
-    if (fetched == null) markFxFetchMiss(code);
+    if (fetched == null) {
+      if (historical) markFxHistoryMiss(code, date);
+      else markFxFetchMiss(code);
+    }
   }
   if (fetched != null) {
     // Issue #206: never persist future-dated rates. They would outrank

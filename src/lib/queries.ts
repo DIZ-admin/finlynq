@@ -1,16 +1,20 @@
 import { db, schema, getDialect } from "@/db";
-import { eq, and, gte, lte, desc, sql, asc, inArray, isNotNull } from "drizzle-orm";
+import { eq, and, gte, lte, desc, sql, asc, inArray, isNotNull, isNull, notInArray, or } from "drizzle-orm";
 import type { SQL, AnyColumn } from "drizzle-orm";
+import { AMOUNT_MATCH_TOLERANCE } from "@/lib/transactions/amount-match";
 import { requireHoldingForInvestmentAccount } from "@/lib/investment-account";
 import type { TransactionSource } from "@/lib/tx-source";
 import type { SortableColumnId } from "@/lib/transactions/columns";
 import { computeReportingFields } from "@/lib/fx/reporting-amount";
 import { getDisplayCurrency } from "@/lib/fx-service";
+import { newRowConditions, type ReviewState } from "@/lib/transactions/review-store";
 
 const { accounts, categories, transactions, portfolioHoldings, securities, budgets, budgetTemplates } = schema;
+/** Category-level money flows: split rows count under their own category (see schema-pg TRANSACTION_CATEGORY_FLOWS_SELECT). */
+const flows = schema.transactionCategoryFlows;
 
 /** Dialect-safe month extraction: strftime for SQLite, to_char for PG */
-function monthExpr(dateCol: typeof transactions.date | typeof transactions.date): SQL<string> {
+function monthExpr(dateCol: AnyColumn): SQL<string> {
   return getDialect() === "postgres"
     ? sql<string>`to_char(${dateCol}::date, 'YYYY-MM')`
     : sql<string>`strftime('%Y-%m', ${dateCol})`;
@@ -42,6 +46,8 @@ type AccountWrite = {
   currency: string;
   note?: string;
   isInvestment?: boolean;
+  creditLimit?: number | null;
+  paymentDueDay?: number | null;
   nameCt?: string | null;
   nameLookup?: string | null;
   aliasCt?: string | null;
@@ -76,7 +82,7 @@ export async function createAccount(userId: string, data: AccountWrite) {
 export async function updateAccount(
   id: number,
   userId: string,
-  data: Partial<AccountWrite & { archived: boolean; isInvestment: boolean }>,
+  data: Partial<AccountWrite & { archived: boolean; isInvestment: boolean; emergencyFund: boolean | null }>,
 ) {
   // Apply the same default when the caller supplies `group` explicitly. We
   // only touch it when `group` is in the payload — leaving an unset group
@@ -150,6 +156,10 @@ export type TxSortFilter = {
   // `eq(transactions.userId, userId)`), so `?id=<another user's id>` and
   // `?id=<nonexistent>` both return zero rows — never the full list.
   id?: number;
+  // The page of rows the encrypted-text filters matched
+  // (transactions/search-scan.ts). Owner-scoped like `id`; an EMPTY array
+  // matches nothing.
+  ids?: number[];
   startDate?: string;
   endDate?: string;
   // Audit-trio range filters (issue #59). All ISO timestamps; gte/lte
@@ -166,12 +176,21 @@ export type TxSortFilter = {
   // per chip.
   accountIds?: number[];
   categoryIds?: number[];
+  // GH #454 — "(Blank)" in the category filters: rows with no category.
+  // `categoryNone` is the top-bar picker (only uncategorized rows);
+  // `categoryIdsIncludeNone` adds them to the Category column's id list.
+  categoryNone?: boolean;
+  categoryIdsIncludeNone?: boolean;
+  // GH #441 — "is not": hide these categories and show everything else.
+  // Rows with no category stay unless `excludeCategoryNone` is also set.
+  excludeCategoryIds?: number[];
+  excludeCategoryNone?: boolean;
   // Ticker (portfolio symbol) substring filter, resolved to holding ids at
   // the route boundary. Symbols are Stream-D encrypted so SQL can't LIKE on
   // them; the route decrypts the user's (small) holdings/securities symbol set,
   // substring-matches the needle, and pushes the matching `portfolio_holding_id`
   // set down here. This keeps the ticker filter SQL-side (scales to any ledger
-  // size) instead of an in-memory pass over a capped 1000-row window. An EMPTY
+  // size) instead of a decrypt-and-match pass over every row. An EMPTY
   // array means "the needle matched no holding" → match nothing.
   portfolioHoldingIds?: number[];
   // Numeric range pushdown for amount / quantity columns. Both are signed
@@ -185,6 +204,9 @@ export type TxSortFilter = {
   quantityEq?: number;
   // Source filter (small-cardinality enum). Multi-select.
   sources?: TransactionSource[];
+  // GH #474 — the "New" review list: only rows that are still new for the
+  // user's review settings (src/lib/transactions/review-inbox.ts).
+  reviewNew?: ReviewState;
   search?: string;
   // Sort whitelist — see SORTABLE_COLUMN_IDS in
   // `@/lib/transactions/columns`. Default = `date DESC`.
@@ -199,6 +221,9 @@ function buildTxFilterConditions(userId: string, filters?: TxSortFilter) {
   // FINLYNQ-177 — single-tx id pushdown. Combined with the user_id predicate
   // above, so another user's id (or a nonexistent one) yields zero rows.
   if (filters?.id != null) conditions.push(eq(transactions.id, filters.id));
+  if (filters?.ids) {
+    conditions.push(filters.ids.length === 0 ? sql`1 = 0` : inArray(transactions.id, filters.ids));
+  }
   if (filters?.startDate) conditions.push(gte(transactions.date, filters.startDate));
   if (filters?.endDate) conditions.push(lte(transactions.date, filters.endDate));
   if (filters?.createdAtFrom) {
@@ -219,8 +244,31 @@ function buildTxFilterConditions(userId: string, filters?: TxSortFilter) {
   if (filters?.accountIds && filters.accountIds.length > 0) {
     conditions.push(inArray(transactions.accountId, filters.accountIds));
   }
-  if (filters?.categoryIds && filters.categoryIds.length > 0) {
-    conditions.push(inArray(transactions.categoryId, filters.categoryIds));
+  if (filters?.categoryNone) conditions.push(isNull(transactions.categoryId));
+  {
+    const ids = filters?.categoryIds ?? [];
+    if (filters?.categoryIdsIncludeNone) {
+      conditions.push(
+        ids.length > 0
+          ? (or(inArray(transactions.categoryId, ids), isNull(transactions.categoryId)) as SQL)
+          : isNull(transactions.categoryId),
+      );
+    } else if (ids.length > 0) {
+      conditions.push(inArray(transactions.categoryId, ids));
+    }
+  }
+  {
+    // GH #441. `NOT IN` alone would drop uncategorized rows (NULL NOT IN is
+    // NULL), so they are kept explicitly unless "(Blank)" is excluded too.
+    const excluded = filters?.excludeCategoryIds ?? [];
+    if (filters?.excludeCategoryNone) conditions.push(isNotNull(transactions.categoryId));
+    if (excluded.length > 0) {
+      conditions.push(
+        filters?.excludeCategoryNone
+          ? notInArray(transactions.categoryId, excluded)
+          : (or(isNull(transactions.categoryId), notInArray(transactions.categoryId, excluded)) as SQL),
+      );
+    }
   }
   // Ticker filter resolved to holding ids (see TxSortFilter doc). An empty
   // array is a real "no holding matched the ticker" signal — match nothing
@@ -233,7 +281,14 @@ function buildTxFilterConditions(userId: string, filters?: TxSortFilter) {
     }
   }
   if (filters?.amountEq != null) {
-    conditions.push(eq(transactions.amount, filters.amountEq));
+    // GH #524: "= 42.50" finds +42.50 and -42.50 (a negative value keeps its
+    // sign), within half a cent (double precision), on the account amount or
+    // the entered amount the column shows. Same rule as amountMatches().
+    const x = filters.amountEq;
+    const tol = AMOUNT_MATCH_TOLERANCE;
+    const near = (col: AnyColumn) =>
+      x < 0 ? sql`abs(${col} - ${x}) < ${tol}` : sql`abs(abs(${col}) - ${x}) < ${tol}`;
+    conditions.push(or(near(transactions.amount), near(transactions.enteredAmount))!);
   } else {
     if (filters?.amountMin != null) conditions.push(gte(transactions.amount, filters.amountMin));
     if (filters?.amountMax != null) conditions.push(lte(transactions.amount, filters.amountMax));
@@ -247,6 +302,7 @@ function buildTxFilterConditions(userId: string, filters?: TxSortFilter) {
   if (filters?.sources && filters.sources.length > 0) {
     conditions.push(inArray(transactions.source, filters.sources));
   }
+  if (filters?.reviewNew) conditions.push(...newRowConditions(filters.reviewNew));
   if (filters?.search) {
     conditions.push(
       sql`(${transactions.payee} LIKE ${'%' + filters.search + '%'} OR ${transactions.note} LIKE ${'%' + filters.search + '%'} OR ${transactions.tags} LIKE ${'%' + filters.search + '%'})`
@@ -277,15 +333,19 @@ function txSortExpr(id: SortableColumnId): AnyColumn {
   }
 }
 
-export async function getTransactions(userId: string, filters?: TxSortFilter) {
-  const conditions = buildTxFilterConditions(userId, filters);
-
-  // Default = `date DESC`. Add `transactions.id DESC` as a stable tiebreaker
-  // so paginated results don't shuffle when many rows share the same value
-  // (especially common when sorting by `source` or `accountType`).
+/** Default = `date DESC`. `transactions.id DESC` is a stable tiebreaker so
+ * paginated results don't shuffle when many rows share the same value
+ * (especially common when sorting by `source` or `accountType`). The
+ * `accountType` sort needs `accounts` joined. */
+function txOrderClauses(filters?: TxSortFilter) {
   const direction = filters?.sortDirection === "asc" ? asc : desc;
   const sortCol = filters?.sortColumnId ? txSortExpr(filters.sortColumnId) : transactions.date;
-  const orderClauses = [direction(sortCol), desc(transactions.id)];
+  return [direction(sortCol), desc(transactions.id)];
+}
+
+export async function getTransactions(userId: string, filters?: TxSortFilter) {
+  const conditions = buildTxFilterConditions(userId, filters);
+  const orderClauses = txOrderClauses(filters);
 
   const query = db
     .select({
@@ -327,6 +387,10 @@ export async function getTransactions(userId: string, filters?: TxSortFilter) {
       note: transactions.note,
       payee: transactions.payee,
       tags: transactions.tags,
+      // GH #450: shown read-only in the edit dialog.
+      externalId: transactions.externalId,
+      // GH #464: the bank's merchant category code, read-only in the dialog.
+      merchantCategoryCode: transactions.merchantCategoryCode,
       linkId: transactions.linkId,
       // Audit-trio (issue #28). Surface for the edit dialog footer + the
       // future "recently modified" sort. Pre-migration rows backfill to
@@ -355,6 +419,32 @@ export async function getTransactions(userId: string, filters?: TxSortFilter) {
   return query.all();
 }
 
+/**
+ * EVERY row the SQL filters allow (limit/offset ignored), in list order, with
+ * only what the encrypted-text filters read: payee / note / tags ciphertext
+ * plus the account and holding ids. Feeds the whole-history search in
+ * transactions/search-scan.ts, which then fetches full rows for one page.
+ */
+export async function getTransactionSearchRows(userId: string, filters?: TxSortFilter) {
+  const conditions = buildTxFilterConditions(userId, filters);
+  return db
+    .select({
+      id: transactions.id,
+      accountId: transactions.accountId,
+      portfolioHoldingId: transactions.portfolioHoldingId,
+      payee: transactions.payee,
+      note: transactions.note,
+      tags: transactions.tags,
+      amount: transactions.amount,
+      enteredAmount: transactions.enteredAmount,
+    })
+    .from(transactions)
+    .leftJoin(accounts, eq(transactions.accountId, accounts.id))
+    .where(and(...conditions))
+    .orderBy(...txOrderClauses(filters))
+    .all();
+}
+
 export async function getTransactionCount(userId: string, filters?: TxSortFilter): Promise<number> {
   const conditions = buildTxFilterConditions(userId, filters);
 
@@ -365,6 +455,27 @@ export async function getTransactionCount(userId: string, filters?: TxSortFilter
     .get();
 
   return result?.count ?? 0;
+}
+
+/**
+ * Id + date of EVERY transaction the list filters allow on the given days
+ * (limit / offset / sort ignored). The Transactions "By day" view
+ * (transactions/day-totals.ts) totals whole days from these, so a day whose
+ * rows run onto the next page still shows its full total.
+ */
+export async function getTransactionIdsOnDates(
+  userId: string,
+  filters: TxSortFilter | undefined,
+  dates: string[],
+): Promise<Array<{ id: number; date: string }>> {
+  if (dates.length === 0) return [];
+  const conditions = buildTxFilterConditions(userId, filters);
+  conditions.push(inArray(transactions.date, dates));
+  return db
+    .select({ id: transactions.id, date: transactions.date })
+    .from(transactions)
+    .where(and(...conditions))
+    .all();
 }
 
 export async function createTransaction(userId: string, data: {
@@ -402,6 +513,8 @@ export async function createTransaction(userId: string, data: {
   isBusiness?: number;
   splitPerson?: string;
   splitRatio?: number;
+  // GH #450 — the id another system gave this charge (MCP record only).
+  externalId?: string | null;
   // Issue #96 multi-currency trade-pair linker. Server-generated UUID stamped
   // into `trade_link_id`. REST never passes it (the column defaults NULL);
   // FINLYNQ-108 routes MCP HTTP record_transaction/bulk_record_transactions
@@ -708,6 +821,7 @@ export async function getBudgets(userId: string, month?: string) {
       // decrypts `categoryNameCt` with session DEK; sorts in memory.
       categoryNameCt: categories.nameCt,
       categoryGroup: categories.group,
+      categoryType: categories.type,
       month: budgets.month,
       amount: budgets.amount,
       currency: budgets.currency,
@@ -828,6 +942,7 @@ export async function getAccountBalances(userId: string, opts?: { includeArchive
       currency: accounts.currency,
       archived: accounts.archived,
       isInvestment: accounts.isInvestment,
+      creditLimit: accounts.creditLimit,
       aliasCt: accounts.aliasCt,
       balance: sql<number>`COALESCE(SUM(${transactions.amount}), 0)`,
     })
@@ -842,6 +957,7 @@ export async function getAccountBalances(userId: string, opts?: { includeArchive
       accounts.currency,
       accounts.archived,
       accounts.isInvestment,
+      accounts.creditLimit,
       accounts.aliasCt,
     )
     .orderBy(accounts.type, accounts.group)
@@ -861,20 +977,55 @@ export async function getMonthlySpending(userId: string, startDate: string, endD
   // category).
   return db
     .select({
-      month: monthExpr(transactions.date),
+      month: monthExpr(flows.date),
       categoryGroup: categories.group,
       categoryNameCt: categories.nameCt,
       categoryType: categories.type,
-      currency: transactions.currency,
-      reportingCurrency: transactions.reportingCurrency,
-      totalAmount: sql<number>`SUM(${transactions.amount})`,
-      totalReporting: sql<number | null>`SUM(${transactions.reportingAmount})`,
+      currency: flows.currency,
+      reportingCurrency: flows.reportingCurrency,
+      totalAmount: sql<number>`SUM(${flows.amount})`,
+      totalReporting: sql<number | null>`SUM(${flows.reportingAmount})`,
     })
-    .from(transactions)
-    .leftJoin(categories, eq(transactions.categoryId, categories.id))
-    .where(and(eq(transactions.userId, userId), gte(transactions.date, startDate), lte(transactions.date, endDate)))
-    .groupBy(monthExpr(transactions.date), categories.nameCt, categories.group, categories.type, transactions.currency, transactions.reportingCurrency)
-    .orderBy(monthExpr(transactions.date))
+    .from(flows)
+    .leftJoin(categories, eq(flows.categoryId, categories.id))
+    .where(and(eq(flows.userId, userId), gte(flows.date, startDate), lte(flows.date, endDate)))
+    .groupBy(monthExpr(flows.date), categories.nameCt, categories.group, categories.type, flows.currency, flows.reportingCurrency)
+    .orderBy(monthExpr(flows.date))
+    .all();
+}
+
+/**
+ * GH #457 — rows behind the dashboard's Top Merchants: expense-category
+ * spending only (split rows under their own category, via the flows view),
+ * leaving out transfer / brokerage / swap legs, investment trades and the
+ * bookkeeping kinds (opening balance, balance adjustment). Payee is ciphertext
+ * for the caller to decrypt; amounts are signed as stored, with the stored
+ * reporting amount for display-currency conversion.
+ */
+export async function getMerchantSpendRows(userId: string, startDate: string, endDate: string) {
+  return db
+    .select({
+      payee: flows.payee,
+      amount: flows.amount,
+      currency: flows.currency,
+      reportingCurrency: flows.reportingCurrency,
+      reportingAmount: flows.reportingAmount,
+    })
+    .from(flows)
+    .innerJoin(categories, eq(flows.categoryId, categories.id))
+    .where(
+      and(
+        eq(flows.userId, userId),
+        gte(flows.date, startDate),
+        lte(flows.date, endDate),
+        eq(categories.type, "E"),
+        isNull(flows.linkId),
+        isNull(flows.tradeLinkId),
+        isNull(flows.swapLinkId),
+        isNull(flows.portfolioHoldingId),
+        sql`(${flows.kind} IS NULL OR ${flows.kind} NOT IN ('opening_balance', 'balance_adjustment'))`,
+      ),
+    )
     .all();
 }
 
@@ -886,20 +1037,20 @@ export async function getSpendingByCategory(userId: string, startDate: string, e
       categoryNameCt: categories.nameCt,
       categoryGroup: categories.group,
       categoryType: categories.type,
-      total: sql<number>`SUM(${transactions.amount})`,
+      total: sql<number>`SUM(${flows.amount})`,
     })
-    .from(transactions)
-    .leftJoin(categories, eq(transactions.categoryId, categories.id))
+    .from(flows)
+    .leftJoin(categories, eq(flows.categoryId, categories.id))
     .where(
       and(
-        eq(transactions.userId, userId),
-        gte(transactions.date, startDate),
-        lte(transactions.date, endDate),
+        eq(flows.userId, userId),
+        gte(flows.date, startDate),
+        lte(flows.date, endDate),
         eq(categories.type, "E")
       )
     )
     .groupBy(categories.id, categories.nameCt, categories.group, categories.type)
-    .orderBy(sql`SUM(${transactions.amount})`)
+    .orderBy(sql`SUM(${flows.amount})`)
     .all();
 }
 
@@ -911,21 +1062,21 @@ export async function getSpendingByCategoryAndCurrency(userId: string, startDate
       categoryNameCt: categories.nameCt,
       categoryGroup: categories.group,
       categoryType: categories.type,
-      currency: transactions.currency,
-      total: sql<number>`SUM(${transactions.amount})`,
+      currency: flows.currency,
+      total: sql<number>`SUM(${flows.amount})`,
     })
-    .from(transactions)
-    .leftJoin(categories, eq(transactions.categoryId, categories.id))
+    .from(flows)
+    .leftJoin(categories, eq(flows.categoryId, categories.id))
     .where(
       and(
-        eq(transactions.userId, userId),
-        gte(transactions.date, startDate),
-        lte(transactions.date, endDate),
+        eq(flows.userId, userId),
+        gte(flows.date, startDate),
+        lte(flows.date, endDate),
         eq(categories.type, "E")
       )
     )
-    .groupBy(categories.id, categories.nameCt, categories.group, categories.type, transactions.currency)
-    .orderBy(sql`SUM(${transactions.amount})`)
+    .groupBy(categories.id, categories.nameCt, categories.group, categories.type, flows.currency)
+    .orderBy(sql`SUM(${flows.amount})`)
     .all();
 }
 
@@ -936,25 +1087,25 @@ export async function getSpendingByCategoryAndCurrency(userId: string, startDate
 export async function getIncomeVsExpenses(userId: string, startDate: string, endDate: string) {
   return db
     .select({
-      month: monthExpr(transactions.date),
+      month: monthExpr(flows.date),
       type: categories.type,
-      currency: transactions.currency,
-      reportingCurrency: transactions.reportingCurrency,
-      totalAmount: sql<number>`SUM(${transactions.amount})`,
-      totalReporting: sql<number | null>`SUM(${transactions.reportingAmount})`,
+      currency: flows.currency,
+      reportingCurrency: flows.reportingCurrency,
+      totalAmount: sql<number>`SUM(${flows.amount})`,
+      totalReporting: sql<number | null>`SUM(${flows.reportingAmount})`,
     })
-    .from(transactions)
-    .leftJoin(categories, eq(transactions.categoryId, categories.id))
+    .from(flows)
+    .leftJoin(categories, eq(flows.categoryId, categories.id))
     .where(
       and(
-        eq(transactions.userId, userId),
-        gte(transactions.date, startDate),
-        lte(transactions.date, endDate),
+        eq(flows.userId, userId),
+        gte(flows.date, startDate),
+        lte(flows.date, endDate),
         sql`${categories.type} IN ('E', 'I')`
       )
     )
-    .groupBy(monthExpr(transactions.date), categories.type, transactions.currency, transactions.reportingCurrency)
-    .orderBy(monthExpr(transactions.date))
+    .groupBy(monthExpr(flows.date), categories.type, flows.currency, flows.reportingCurrency)
+    .orderBy(monthExpr(flows.date))
     .all();
 }
 
@@ -968,34 +1119,34 @@ export async function getIncomeVsExpenses(userId: string, startDate: string, end
 export async function getIncomeExpenseByCategory(userId: string, startDate: string, endDate: string) {
   return db
     .select({
-      month: monthExpr(transactions.date),
+      month: monthExpr(flows.date),
       type: categories.type,
       categoryId: categories.id,
       categoryNameCt: categories.nameCt,
-      currency: transactions.currency,
-      reportingCurrency: transactions.reportingCurrency,
-      totalAmount: sql<number>`SUM(${transactions.amount})`,
-      totalReporting: sql<number | null>`SUM(${transactions.reportingAmount})`,
+      currency: flows.currency,
+      reportingCurrency: flows.reportingCurrency,
+      totalAmount: sql<number>`SUM(${flows.amount})`,
+      totalReporting: sql<number | null>`SUM(${flows.reportingAmount})`,
     })
-    .from(transactions)
-    .leftJoin(categories, eq(transactions.categoryId, categories.id))
+    .from(flows)
+    .leftJoin(categories, eq(flows.categoryId, categories.id))
     .where(
       and(
-        eq(transactions.userId, userId),
-        gte(transactions.date, startDate),
-        lte(transactions.date, endDate),
+        eq(flows.userId, userId),
+        gte(flows.date, startDate),
+        lte(flows.date, endDate),
         sql`${categories.type} IN ('E', 'I')`
       )
     )
     .groupBy(
-      monthExpr(transactions.date),
+      monthExpr(flows.date),
       categories.type,
       categories.id,
       categories.nameCt,
-      transactions.currency,
-      transactions.reportingCurrency,
+      flows.currency,
+      flows.reportingCurrency,
     )
-    .orderBy(monthExpr(transactions.date))
+    .orderBy(monthExpr(flows.date))
     .all();
 }
 
@@ -1009,22 +1160,22 @@ export async function getSpendingByCategoryWithReporting(userId: string, startDa
       categoryNameCt: categories.nameCt,
       categoryGroup: categories.group,
       categoryType: categories.type,
-      currency: transactions.currency,
-      reportingCurrency: transactions.reportingCurrency,
-      totalAmount: sql<number>`SUM(${transactions.amount})`,
-      totalReporting: sql<number | null>`SUM(${transactions.reportingAmount})`,
+      currency: flows.currency,
+      reportingCurrency: flows.reportingCurrency,
+      totalAmount: sql<number>`SUM(${flows.amount})`,
+      totalReporting: sql<number | null>`SUM(${flows.reportingAmount})`,
     })
-    .from(transactions)
-    .leftJoin(categories, eq(transactions.categoryId, categories.id))
+    .from(flows)
+    .leftJoin(categories, eq(flows.categoryId, categories.id))
     .where(
       and(
-        eq(transactions.userId, userId),
-        gte(transactions.date, startDate),
-        lte(transactions.date, endDate),
+        eq(flows.userId, userId),
+        gte(flows.date, startDate),
+        lte(flows.date, endDate),
         eq(categories.type, "E")
       )
     )
-    .groupBy(categories.id, categories.nameCt, categories.group, categories.type, transactions.currency, transactions.reportingCurrency)
+    .groupBy(categories.id, categories.nameCt, categories.group, categories.type, flows.currency, flows.reportingCurrency)
     .all();
 }
 

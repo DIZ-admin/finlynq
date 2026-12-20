@@ -108,13 +108,23 @@ describe("spotlight — currency", () => {
 
   it("converts mixed-currency spend per slice instead of summing natively", () => {
     // FINLYNQ-123: SUM(amount) across currencies under one label is meaningless.
-    // Budgets and anomalies must group by transactions.currency and convert.
-    for (const name of ["getOverspentBudgets", "getSpendingAnomalies"]) {
+    // Budgets and anomalies must group by the flow row's currency and convert
+    // (they read transaction_category_flows so split rows count).
+    for (const name of ["getSpendingAnomalies"]) {
       const start = SPOTLIGHT.indexOf(`async function ${name}(`);
       const body = SPOTLIGHT.slice(start, SPOTLIGHT.indexOf("\n}\n", start));
-      expect(body, `${name} must group by currency`).toContain("transactions.currency");
+      expect(body, `${name} must group by currency`).toContain("flows.currency");
       expect(body, `${name} must convert each slice`).toContain("convertWithRateMap(");
     }
+  });
+
+  it("reads overspent budgets from the month model, which converts per slice", () => {
+    // GH #509 phase 1: the Budgets page's own month (reporting amounts, group
+    // lines, carryover), not a second query.
+    const start = SPOTLIGHT.indexOf("async function getOverspentBudgets(");
+    const body = SPOTLIGHT.slice(start, SPOTLIGHT.indexOf("\n}\n", start));
+    expect(body).toContain("loadBudgetMonth(");
+    expect(body).toContain("spendingUnits(");
   });
 
   it("applies the large-bill / renewal thresholds to the CONVERTED amount", () => {

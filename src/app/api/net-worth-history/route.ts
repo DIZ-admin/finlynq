@@ -1,5 +1,5 @@
 /**
- * GET /api/net-worth-history?period=6m|1y|all&accountId=<optional int>
+ * GET /api/net-worth-history?period=6m|1y|all&accountId=<optional int>&resolution=month
  *
  * Accurate "Net Worth Over Time" (and per-account "Balance Over Time") daily
  * series. Cash/liability accounts are computed live from `transactions`;
@@ -43,6 +43,8 @@ import {
   reportRebuildProgress,
   tryBeginCashRebuild,
   endCashRebuild,
+  getHoldingAccountIds,
+  reapableInvestmentAccounts,
 } from "@/lib/portfolio/snapshots/rebuild";
 import { rebuildCashSnapshots } from "@/lib/portfolio/snapshots/cash-builder";
 import {
@@ -59,6 +61,7 @@ import {
   type CashDirtyRow,
 } from "@/lib/portfolio/snapshots/cash-dirty";
 import { withOp } from "@/lib/diagnostics/op-context";
+import { monthEndPoints } from "@/lib/net-worth-month-end";
 
 /**
  * DEK-bearing self-heal. Background jobs have no DEK (Stream D encrypts holding
@@ -90,9 +93,16 @@ function kickSelfHeal(
       // instead of a perma-"starting…". `tryBeginRebuild` above seeds the entry
       // running:true, but WITHOUT an onProgress callback `totalDays`/
       // `daysProcessed` never update, so the button froze on "starting…" the
-      // whole walk even though the rebuild was progressing fine.
-      const result = await rebuildPortfolioSnapshots(userId, from, today, dek, (done, total) =>
-        reportRebuildProgress(userId, done, total),
+      // whole walk even though the rebuild was progressing fine. Forward the
+      // phase too: without it the closing cash leg reported under the
+      // investment label, and its account-days count ("day X of 28633") read as
+      // decades of balance history.
+      const result = await rebuildPortfolioSnapshots(
+        userId,
+        from,
+        today,
+        dek,
+        (done, total, phase) => reportRebuildProgress(userId, done, total, phase),
       );
       if (dirtyMarkedAt) await clearDirtyIfUnchanged(userId, dirtyMarkedAt);
       endRebuild(userId, { result });
@@ -255,6 +265,10 @@ async function handleGet(request: NextRequest) {
     ? parseInt(params.get("accountId")!, 10)
     : null;
   const basis = parseBasis(params.get("basis"), accountId);
+  // `resolution=month` (the dashboard hero line): one point per calendar
+  // month (its last day, today for the current month), with no per-account
+  // breakdown, so the payload stays small. Anything else is the daily series.
+  const monthly = params.get("resolution") === "month";
 
   try {
     const today = new Date().toISOString().slice(0, 10);
@@ -371,34 +385,51 @@ async function handleGet(request: NextRequest) {
       const alias = decryptName((b as { aliasCt?: string | null }).aliasCt, dek, null);
       accountNameById.set(b.accountId, safeAccountName({ id: b.accountId, name, alias }));
     }
-    const series = rawSeries.map((p) => {
-      const named = p.breakdown.map((e) => ({
-        id: e.accountId,
-        name: accountNameById.get(e.accountId) ?? `Account #${e.accountId}`,
-        value: e.value,
-      }));
-      const { rows, other } = rankBreakdown(named, { maxMembers: 10 });
-      const breakdown = other ? [...rows, other] : rows;
-      // FINLYNQ-129 — the stacked "By account" view needs the FULL per-account
-      // members (with stable account ids) so the client can re-rank + stack on
-      // toggle. `breakdown` stays the pre-ranked top-10 + "Other" tooltip rows.
-      return { date: p.date, value: p.value, breakdown, members: named };
-    });
+    const series = monthly
+      ? monthEndPoints(rawSeries)
+      : rawSeries.map((p) => {
+          const named = p.breakdown.map((e) => ({
+            id: e.accountId,
+            name: accountNameById.get(e.accountId) ?? `Account #${e.accountId}`,
+            value: e.value,
+          }));
+          const { rows, other } = rankBreakdown(named, { maxMembers: 10 });
+          const breakdown = other ? [...rows, other] : rows;
+          // FINLYNQ-129 — the stacked "By account" view needs the FULL per-account
+          // members (with stable account ids) so the client can re-rank + stack on
+          // toggle. `breakdown` stays the pre-ranked top-10 + "Other" tooltip rows.
+          return { date: p.date, value: p.value, breakdown, members: named };
+        });
 
     // Auto-rebuild stale investment history with the request DEK (a cron can't
     // — see kickSelfHeal). Only when we actually have a DEK to price correctly.
     if (dek) {
       const needsInitialBackfill =
         liveInvestmentByAccount.size > 0 && snapshots.length === 0;
-      // Orphaned investment snapshots: a stored per-account row whose account no
-      // longer reports a live holdings value (its holdings/transactions were
-      // deleted). Such rows keep feeding the chart's historical line until a
-      // rebuild reaps them, so trigger the self-heal (which now deletes orphans)
-      // the moment we see one. Catches both the all-deleted and the
-      // some-accounts-emptied cases.
-      const hasInvestmentOrphans = snapshots.some(
-        (s) => !liveInvestmentByAccount.has(s.accountId),
+      // Orphaned investment snapshots: a stored per-account row the rebuild's
+      // reaper would delete (its account no longer has any holding). Such rows
+      // keep feeding the chart's historical line until a rebuild reaps them, so
+      // trigger the self-heal the moment we see one. Judged by the REAPER's
+      // rule (reapableInvestmentAccounts), not "no live holdings value": an
+      // emptied account has no live value but keeps a legitimate zero row every
+      // day, and treating it as an orphan rebuilt ALL history (investment +
+      // cash) on every chart load, since the rebuild never removes those rows.
+      // Accounts with a live value hold positions, so only the rest are probed.
+      const orphanCandidates = new Set(
+        snapshots
+          .map((s) => s.accountId)
+          .filter((id) => !liveInvestmentByAccount.has(id)),
       );
+      let hasInvestmentOrphans = false;
+      if (orphanCandidates.size > 0) {
+        try {
+          const keep = await getHoldingAccountIds(userId);
+          hasInvestmentOrphans =
+            reapableInvestmentAccounts(orphanCandidates, keep).length > 0;
+        } catch {
+          /* orphan probe is best-effort */
+        }
+      }
       let dirtyFrom: string | null = null;
       let dirtyMarkedAt: string | null = null;
       try {

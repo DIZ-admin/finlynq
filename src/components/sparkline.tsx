@@ -1,6 +1,6 @@
 "use client";
 
-import { AreaChart, Area, ResponsiveContainer, Tooltip } from "recharts";
+import { AreaChart, Area, ResponsiveContainer, Tooltip, YAxis } from "recharts";
 import { formatCurrency, getMonthLabel } from "@/lib/currency";
 
 type SparklineProps = {
@@ -14,6 +14,22 @@ type SparklineProps = {
   labels?: string[];
   /** Currency used to format the tooltip value. */
   currency?: string;
+  /**
+   * Fill the parent's height instead of the fixed 30px (GH #434: the dashboard
+   * Net Worth card draws its line across the whole tile).
+   */
+  fill?: boolean;
+  /**
+   * Y range. Omitted = from 0, as every stat-tile sparkline. Pass the data's
+   * own range (niceDomain) where a change must be visible on a large value.
+   */
+  domain?: [number, number];
+  /**
+   * Classes for the drawn area (e.g. opacity). Set here rather than on a
+   * wrapper: an opacity on the wrapper makes it a stacking context, which puts
+   * the tooltip under any content layered above the chart (GH #446).
+   */
+  areaClassName?: string;
 };
 
 type SparkRow = { index: number; value: number; label?: string };
@@ -52,14 +68,15 @@ function SparklineTooltip({
   );
 }
 
-export function Sparkline({ data, color, labels, currency = "USD" }: SparklineProps) {
+export function Sparkline({ data, color, labels, currency = "USD", fill = false, domain, areaClassName }: SparklineProps) {
   const chartData: SparkRow[] = data.map((value, index) => ({ index, value, label: labels?.[index] }));
   const interactive = Boolean(labels?.length);
 
   return (
-    <div className="w-full h-[30px]">
-      <ResponsiveContainer width="100%" height={30} minWidth={0}>
-        <AreaChart data={chartData} margin={{ top: 2, right: 2, bottom: 2, left: 2 }}>
+    <div className={fill ? "w-full h-full" : "w-full h-[30px]"}>
+      <ResponsiveContainer width="100%" height={fill ? "100%" : 30} minWidth={0}>
+        <AreaChart data={chartData} margin={fill ? { top: 0, right: 0, bottom: 0, left: 0 } : { top: 2, right: 2, bottom: 2, left: 2 }}>
+          {domain && <YAxis hide domain={domain} />}
           <defs>
             <linearGradient id={`spark-${color.replace("#", "")}`} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor={color} stopOpacity={0.3} />
@@ -74,10 +91,12 @@ export function Sparkline({ data, color, labels, currency = "USD" }: SparklinePr
               // overflow-hidden card. Render the tooltip ABOVE the cursor
               // (escape + reverse on the Y axis) so it lands inside the card
               // body, and keep X inside the viewbox so it never clips the card
-              // edges. (Do NOT use the `portal` prop — recharts then drops the
-              // positioning transform entirely.)
-              allowEscapeViewBox={{ x: false, y: true }}
-              reverseDirection={{ x: false, y: true }}
+              // edges. A `fill` chart already covers its card, so its tooltip
+              // stays inside the chart on both axes (GH #446). (Do NOT use the
+              // `portal` prop — recharts then drops the positioning transform
+              // entirely.)
+              allowEscapeViewBox={{ x: false, y: !fill }}
+              reverseDirection={{ x: false, y: !fill }}
               offset={8}
               wrapperStyle={{ zIndex: 50, pointerEvents: "none" }}
               isAnimationActive={false}
@@ -90,6 +109,7 @@ export function Sparkline({ data, color, labels, currency = "USD" }: SparklinePr
             strokeWidth={1.5}
             fill={`url(#spark-${color.replace("#", "")})`}
             isAnimationActive={false}
+            className={areaClassName}
             activeDot={interactive ? { r: 3, stroke: color, strokeWidth: 1, fill: color } : false}
           />
         </AreaChart>

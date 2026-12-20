@@ -19,18 +19,21 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { getDialect } from "@/db";
+import { isRegistrationOpen } from "@/lib/auth/registration";
 import { verifyPassword, createSessionToken, AUTH_COOKIE } from "@/lib/auth";
 import { SESSION_TTL_MS } from "@/lib/auth/jwt";
 import { getUserByIdentifier, recordSuccessfulLogin } from "@/lib/auth/queries";
 import { logApiError } from "@/lib/validate";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { isSafeNext } from "@/lib/auth/safe-redirect";
+import { relativeRedirect } from "@/lib/auth/relative-redirect";
 import { deriveKEK, unwrapDEK } from "@/lib/crypto/envelope";
 import { putDEK } from "@/lib/crypto/dek-cache";
 import { enqueueBackfillSecurities } from "@/lib/securities/backfill";
 import { enqueueUpgradeStagingEncryption } from "@/lib/email-import/upgrade-staging-encryption";
 import { enqueueProcessPendingInbox } from "@/lib/email-import/process-pending-inbox";
 import { enqueueUpgradeUserFieldEncryption } from "@/lib/crypto/upgrade-user-fields";
+import { applyUserLocaleCookie } from "@/lib/settings/locale";
 
 export interface ZeroClickAccount {
   /** Username or email of the fixture account. HARDCODED by the caller. */
@@ -70,6 +73,11 @@ export async function zeroClickLogin(
       { error: `/${account.slug} is only available on the managed deployment.` },
       { status: 403 },
     );
+  }
+  // GH #435: a server with sign-up turned off offers no public demo login
+  // either; send the visitor to the sign-in page instead.
+  if (!isRegistrationOpen()) {
+    return relativeRedirect("/cloud");
   }
 
   const nextRaw = request.nextUrl.searchParams.get("next");
@@ -153,16 +161,8 @@ export async function zeroClickLogin(
       enqueueProcessPendingInbox(user.id, dek);
     }
 
-    // Build the absolute redirect URL from the X-Forwarded-* headers Caddy
-    // sets, NOT from request.url. Behind the reverse proxy the upstream URL is
-    // the systemd-bound 0.0.0.0:3456 form, so `new URL(next, request.url)`
-    // produces a Location header that breaks in the browser
-    // ("ERR_ADDRESS_INVALID").
-    const forwardedHost = request.headers.get("x-forwarded-host");
-    const forwardedProto = request.headers.get("x-forwarded-proto");
-    const host = forwardedHost ?? request.nextUrl.host;
-    const proto = forwardedProto ?? request.nextUrl.protocol.replace(/:$/, "");
-    const response = NextResponse.redirect(`${proto}://${host}${next}`);
+    // `next` passed isSafeNext, so it is a same-site path.
+    const response = relativeRedirect(next);
     response.cookies.set(AUTH_COOKIE, token, {
       httpOnly: true,
       secure: process.env.NODE_ENV === "production",
@@ -170,6 +170,7 @@ export async function zeroClickLogin(
       maxAge: 60 * 60 * 24,
       path: "/",
     });
+    await applyUserLocaleCookie(response, user.id);
     return response;
   } catch (error) {
     await logApiError("GET", `/${account.slug}`, error);

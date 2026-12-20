@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { db, schema } from "@/db";
 import { eq, and, sql } from "drizzle-orm";
 import { detectRecurringTransactions } from "@/lib/recurring-detector";
+import { dismissedLookups, withoutDismissed } from "@/lib/subscriptions/dismissals";
 import { requireAuth } from "@/lib/auth/require-auth";
 import { requireEncryption } from "@/lib/auth/require-encryption";
 import { z } from "zod";
@@ -19,6 +20,8 @@ import { pgErrorConstraint } from "@/lib/db-utils";
 // dev-mode gated any more.
 
 const STATUSES = ["active", "paused", "cancelled"] as const;
+// Feedback #36: "income" = money in. The amount stays positive either way.
+const TYPES = ["bill", "income"] as const;
 const FREQUENCY_ERROR = `frequency must be one of: ${SUBSCRIPTION_FREQUENCIES.join(", ")}`;
 
 // Optional, clearable date: "" and null both mean "no date".
@@ -54,6 +57,7 @@ const createSchema = z.object({
   accountId: optionalFk,
   nextDate: optionalDate,
   status: z.enum(STATUSES).optional(),
+  type: z.enum(TYPES).optional(),
   cancelReminderDate: optionalDate,
   notes: z.string().nullable().optional(),
 });
@@ -71,6 +75,7 @@ const putSchema = z.object({
   accountId: optionalFk,
   nextDate: optionalDate,
   status: z.enum(STATUSES).optional(),
+  type: z.enum(TYPES).optional(),
   cancelReminderDate: optionalDate,
   notes: z.string().nullable().optional(),
 });
@@ -98,6 +103,7 @@ export async function GET(request: NextRequest) {
       accountNameCt: schema.accounts.nameCt,
       nextDate: schema.subscriptions.nextDate,
       status: schema.subscriptions.status,
+      type: schema.subscriptions.type,
       cancelReminderDate: schema.subscriptions.cancelReminderDate,
       notes: schema.subscriptions.notes,
     })
@@ -193,8 +199,10 @@ export async function POST(request: NextRequest) {
         { asOf: todayISO() },
       );
 
-      // Filter to likely subscriptions (recurring expenses)
-      const suggestions = detected
+      // Filter to likely subscriptions (recurring expenses), leaving out the
+      // payees the user marked "Not a subscription" (GH #428).
+      const dismissed = await dismissedLookups(userId);
+      const suggestions = withoutDismissed(detected, (r) => r.payee, dismissed, dek)
         .filter((r) => r.avgAmount < 0)
         .map((r) => ({
           name: r.payee,
@@ -255,6 +263,7 @@ export async function POST(request: NextRequest) {
         accountId: d.accountId ?? null,
         nextDate: d.nextDate ?? null,
         status: d.status ?? "active",
+        type: d.type ?? "bill",
         cancelReminderDate: d.cancelReminderDate ?? null,
         notes: encryptOptional(dek, d.notes || null),
         ...enc,

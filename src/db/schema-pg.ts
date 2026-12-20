@@ -26,6 +26,8 @@ import {
   bigint,
   real,
   smallint,
+  pgView,
+  type AnyPgColumn,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 
@@ -74,14 +76,34 @@ export const accounts = pgTable("accounts", {
   nameLookup: text("name_lookup"),
   aliasCt: text("alias_ct"),
   aliasLookup: text("alias_lookup"),
+  // Budget v2 (2026-10-30) — how the account counts in the budget. NULL =
+  // automatic (src/lib/budgets/account-roles.ts): a liability linked to a
+  // non-revolving loan is a debt payment, everything else counts by category.
+  budgetRole: text("budget_role").$type<"categories" | "debt_payment" | "excluded" | null>(),
+  // Monthly payment planned for a debt-payment account with no loan schedule.
+  budgetPaymentAmount: doublePrecision("budget_payment_amount"),
+  // GH #477 (2026-11-28) — counts toward the Financial Health emergency fund.
+  // NULL = automatic (a non-investment account in a cash group), true =
+  // always (an investment account such as a money market counts at market
+  // value), false = never. Rule: src/lib/accounts/emergency-fund.ts.
+  emergencyFund: boolean("emergency_fund"),
+  // GH #493 (2026-12-02) — credit limit of a card or credit line, in the
+  // account's currency. NULL = none. Rule: src/lib/accounts/credit-limit.ts.
+  creditLimit: doublePrecision("credit_limit"),
+  // GH #510 (2026-12-12) — day of the month (1-31) a card's payment is due.
+  // NULL = not set. Rule: src/lib/accounts/payment-due.ts.
+  paymentDueDay: smallint("payment_due_day"),
 }, (t) => [
   uniqueIndex("accounts_user_name_lookup_uniq").on(t.userId, t.nameLookup),
   index("idx_accounts_user_id").on(t.userId),
   // ─── CHECK constraints — mirror of the migration chain ───
   // Adding one in a migration means declaring it here in the SAME commit;
   // tests/schema-check-parity.test.ts fails the build otherwise.
+  check("accounts_budget_role_check", sql`${t.budgetRole} IN ('categories','debt_payment','excluded')`),
+  check("accounts_credit_limit_check", sql`${t.creditLimit} > 0`),
   check("accounts_csv_mapping_mode_check", sql`${t.csvMappingMode} IN ('confirm','auto')`),
   check("accounts_mode_check", sql`${t.mode} IN ('auto','approve','manual')`),
+  check("accounts_payment_due_day_check", sql`${t.paymentDueDay} BETWEEN 1 AND 31`),
   check("accounts_ofx_payee_source_check", sql`${t.ofxPayeeSource} IN ('name','memo')`),
 ]);
 
@@ -150,6 +172,11 @@ export const transactions = pgTable("transactions", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   source: text("source").notNull().default("manual"),
+  // GH #474 — set when the user marks a synced/imported row reviewed (or
+  // edits it). NULL = not marked one by one; whether the row is still "new"
+  // also depends on the user's reviewed-through time
+  // (src/lib/transactions/review-inbox.ts).
+  reviewedAt: timestamp("reviewed_at", { withTimezone: true }),
   quantity: doublePrecision("quantity"),
   // FK introduced 2026-04-26. Nullable. The legacy encrypted text column
   // `portfolio_holding` was dropped in Phase 6 (2026-04-29) — the FK is
@@ -165,6 +192,15 @@ export const transactions = pgTable("transactions", {
   isBusiness: integer("is_business").default(0),
   importHash: text("import_hash"),
   fitId: text("fit_id"),
+  // GH #450 — the id another system gave this charge, set by a tool that
+  // records from that system (MCP manage_transactions) so a later run can
+  // tell it is already recorded. Plain text; at most one row per account
+  // carries a given id (uq_transactions_external_id).
+  externalId: text("external_id"),
+  // GH #464 — the card network's merchant category code (ISO 18245, 4 digits)
+  // the bank sent with the charge (SimpleFIN `mcc`). Plain text like fit_id;
+  // never part of import_hash. NULL when none was sent or the bank sent 0000.
+  merchantCategoryCode: text("merchant_category_code"),
   linkId: text("link_id"),
   // Issue #96 — multi-currency trade pair linker. Server-generated UUID
   // (NEVER accepted from client) that groups the cash leg + stock leg of a
@@ -221,6 +257,8 @@ export const transactions = pgTable("transactions", {
   index("idx_transactions_user_id").on(t.userId),
   index("idx_transactions_user_import_hash").on(t.userId, t.importHash)
     .where(sql`(import_hash IS NOT NULL)`),
+  uniqueIndex("uq_transactions_external_id").on(t.userId, t.accountId, t.externalId)
+    .where(sql`(external_id IS NOT NULL)`),
   uniqueIndex("transactions_one_opening_balance_per_account").on(t.userId, t.accountId)
     .where(sql`(kind = 'opening_balance'::text)`),
   index("transactions_related_holding_idx").on(t.relatedHoldingId)
@@ -436,11 +474,170 @@ export const budgets = pgTable("budgets", {
     .references(() => categories.id)
     .notNull(),
   month: text("month").notNull(),
+  /** The month's whole budget: what every reader reads (plan/budget-rules.md). */
   amount: doublePrecision("amount").notNull().default(0),
-  currency: text("currency").notNull().default("CAD"),
+  currency: text("currency").notNull().default("USD"),
+  /** The part of `amount` that came from budget rules at the last recompute; NULL = none. */
+  rulesAmount: doublePrecision("rules_amount"),
+  /** "Use only this amount": the line's rules are ignored for this month. */
+  override: boolean("override").notNull().default(false),
 }, (t) => [
   uniqueIndex("budgets_user_category_month_unique").on(t.userId, t.categoryId, t.month),
   index("idx_budgets_user_id").on(t.userId),
+]);
+
+// ─── Budget v2 (2026-10-30, plan/budget-v2.md) ──────────────────────────────
+// Per category OR per category group (exactly one of the two): left out of the
+// budget, budgeted as one group line, leftover rolls over, overspending carries.
+export const budgetLineSettings = pgTable("budget_line_settings", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  categoryId: integer("category_id").references(() => categories.id, { onDelete: "cascade" }),
+  groupName: text("group_name"),
+  // GH #509: an attribute value budgeted as one line (by_group = "as one line").
+  attributeValueId: integer("attribute_value_id").references(() => categoryAttributeValues.id, { onDelete: "cascade" }),
+  /** Top-level attribute values only: the side the branch counts on (NULL = expense). */
+  budgetSide: text("budget_side").$type<"income" | "expense">(),
+  excluded: boolean("excluded").notNull().default(false),
+  byGroup: boolean("by_group").notNull().default(false),
+  rollover: boolean("rollover").notNull().default(false),
+  rolloverNegative: text("rollover_negative").notNull().default("carry").$type<"carry" | "reset">(),
+}, (t) => [
+  index("idx_budget_line_settings_user_id").on(t.userId),
+  uniqueIndex("budget_line_settings_category_unique").on(t.userId, t.categoryId).where(sql`(category_id IS NOT NULL)`),
+  uniqueIndex("budget_line_settings_group_unique").on(t.userId, t.groupName).where(sql`(group_name IS NOT NULL)`),
+  uniqueIndex("budget_line_settings_value_unique").on(t.userId, t.attributeValueId).where(sql`(attribute_value_id IS NOT NULL)`),
+  check("budget_line_settings_target_check", sql`num_nonnulls(${t.categoryId}, ${t.groupName}, ${t.attributeValueId}) = 1`),
+  check("budget_line_settings_side_check", sql`${t.budgetSide} IN ('income','expense')`),
+  check("budget_line_settings_rollover_negative_check", sql`${t.rolloverNegative} IN ('carry','reset')`),
+]);
+
+// The monthly amount of a category group budgeted as one line.
+export const budgetGroupAmounts = pgTable("budget_group_amounts", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  groupName: text("group_name").notNull(),
+  month: text("month").notNull(),
+  amount: doublePrecision("amount").notNull().default(0),
+  currency: text("currency").notNull().default("USD"),
+  rulesAmount: doublePrecision("rules_amount"),
+  override: boolean("override").notNull().default(false),
+}, (t) => [
+  uniqueIndex("budget_group_amounts_user_group_month_unique").on(t.userId, t.groupName, t.month),
+]);
+
+// GH #509: the monthly amount of an attribute value budgeted as one line.
+export const budgetValueAmounts = pgTable("budget_value_amounts", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  attributeValueId: integer("attribute_value_id")
+    .references(() => categoryAttributeValues.id, { onDelete: "cascade" })
+    .notNull(),
+  month: text("month").notNull(),
+  amount: doublePrecision("amount").notNull().default(0),
+  currency: text("currency").notNull().default("USD"),
+  rulesAmount: doublePrecision("rules_amount"),
+  override: boolean("override").notNull().default(false),
+}, (t) => [
+  uniqueIndex("budget_value_amounts_user_value_month_unique").on(t.userId, t.attributeValueId, t.month),
+  index("idx_budget_value_amounts_user_id").on(t.userId),
+]);
+
+// Budget rules (2026-11-09, plan/budget-rules.md): an amount from a start month
+// to an optional end month, with an optional increase every month or every
+// year. They fill the CURRENT and later months of `budgets` /
+// `budget_group_amounts`; a month that has ended is never recomputed.
+export const budgetRules = pgTable("budget_rules", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  categoryId: integer("category_id").references(() => categories.id, { onDelete: "cascade" }),
+  groupName: text("group_name"),
+  attributeValueId: integer("attribute_value_id").references(() => categoryAttributeValues.id, { onDelete: "cascade" }),
+  amount: doublePrecision("amount").notNull(),
+  currency: text("currency").notNull().default("USD"),
+  startMonth: text("start_month").notNull(),
+  endMonth: text("end_month"),
+  increaseMode: text("increase_mode").$type<"percent" | "amount">(),
+  increaseValue: doublePrecision("increase_value"),
+  increaseEvery: text("increase_every").$type<"month" | "year">(),
+  stepMonth: integer("step_month"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("idx_budget_rules_user_id").on(t.userId),
+  index("idx_budget_rules_category_id").on(t.categoryId),
+  index("idx_budget_rules_attribute_value_id").on(t.attributeValueId),
+  check("budget_rules_target_check", sql`num_nonnulls(${t.categoryId}, ${t.groupName}, ${t.attributeValueId}) = 1`),
+  check("budget_rules_increase_mode_check", sql`${t.increaseMode} IN ('percent','amount')`),
+  check("budget_rules_increase_every_check", sql`${t.increaseEvery} IN ('month','year')`),
+  check("budget_rules_step_month_check", sql`${t.stepMonth} >= 1 AND ${t.stepMonth} <= 12`),
+  check("budget_rules_months_check", sql`${t.endMonth} IS NULL OR ${t.endMonth} >= ${t.startMonth}`),
+  check("budget_rules_amount_check", sql`${t.amount} >= 0`),
+]);
+
+// A user's own reset (0) or edit of what a rollover line carries into a month.
+export const budgetCarryoverSets = pgTable("budget_carryover_sets", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  categoryId: integer("category_id").references(() => categories.id, { onDelete: "cascade" }),
+  groupName: text("group_name"),
+  attributeValueId: integer("attribute_value_id").references(() => categoryAttributeValues.id, { onDelete: "cascade" }),
+  month: text("month").notNull(),
+  amount: doublePrecision("amount").notNull().default(0),
+  currency: text("currency").notNull().default("USD"),
+  // Rollover is off from this month (amount unused). A month rolls over when
+  // the latest row at or before it is not off. Migration 20261123b.
+  off: boolean("off").notNull().default(false),
+}, (t) => [
+  index("idx_budget_carryover_sets_user_id").on(t.userId),
+  uniqueIndex("budget_carryover_sets_category_unique").on(t.userId, t.categoryId, t.month).where(sql`(category_id IS NOT NULL)`),
+  uniqueIndex("budget_carryover_sets_group_unique").on(t.userId, t.groupName, t.month).where(sql`(group_name IS NOT NULL)`),
+  uniqueIndex("budget_carryover_sets_value_unique").on(t.userId, t.attributeValueId, t.month).where(sql`(attribute_value_id IS NOT NULL)`),
+  check("budget_carryover_sets_target_check", sql`num_nonnulls(${t.categoryId}, ${t.groupName}, ${t.attributeValueId}) = 1`),
+]);
+
+// FINLYNQ-219: a user's guidance notes, the personal half of the AI guidance
+// library (the general half is code: src/lib/guides/modules). Every text
+// column is encrypted with the user's DEK; `path_lookup` is the HMAC that
+// keeps one active note per path. Retiring keeps the row (retired_at) and its
+// revisions. Migration 20261116b_user_guidance_notes.sql.
+export const userGuidanceNotes = pgTable("user_guidance_notes", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  pathCt: text("path_ct").notNull(),
+  pathLookup: text("path_lookup").notNull(),
+  titleCt: text("title_ct").notNull(),
+  summaryCt: text("summary_ct"),
+  bodyCt: text("body_ct").notNull(),
+  version: integer("version").notNull().default(1),
+  updatedBy: text("updated_by").notNull().default("user").$type<"user" | "assistant">(),
+  retiredAt: timestamp("retired_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("idx_user_guidance_notes_user_id").on(t.userId),
+  uniqueIndex("user_guidance_notes_active_path_unique").on(t.userId, t.pathLookup).where(sql`(retired_at IS NULL)`),
+  check("user_guidance_notes_updated_by_check", sql`${t.updatedBy} IN ('user','assistant')`),
+]);
+
+// Every save and retire of a note, append-only.
+export const userGuidanceNoteRevisions = pgTable("user_guidance_note_revisions", {
+  id: serial("id").primaryKey(),
+  noteId: integer("note_id").notNull().references(() => userGuidanceNotes.id, { onDelete: "cascade" }),
+  userId: text("user_id").notNull(),
+  version: integer("version").notNull(),
+  action: text("action").notNull().$type<"save" | "retire">(),
+  pathCt: text("path_ct").notNull(),
+  titleCt: text("title_ct").notNull(),
+  summaryCt: text("summary_ct"),
+  bodyCt: text("body_ct").notNull(),
+  updatedBy: text("updated_by").notNull().$type<"user" | "assistant">(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("idx_user_guidance_note_revisions_note").on(t.noteId, t.version),
+  index("idx_user_guidance_note_revisions_user_id").on(t.userId),
+  check("user_guidance_note_revisions_action_check", sql`${t.action} IN ('save','retire')`),
+  check("user_guidance_note_revisions_updated_by_check", sql`${t.updatedBy} IN ('user','assistant')`),
 ]);
 
 export const loans = pgTable("loans", {
@@ -448,6 +645,9 @@ export const loans = pgTable("loans", {
   userId: text("user_id").notNull(),
   // Stream D Phase 4 (2026-05-03) — plaintext `name` column physically
   // dropped. Reads via `name_ct` + DEK; exact-match queries via `name_lookup`.
+  // 2026-11-29 (GH #479): a free LABEL ("Mortgage", "Car loan", anything),
+  // display and grouping only; nothing calculates from it. Stored through
+  // `normalizeLoanLabel` (src/lib/loans/loan-shape.ts).
   type: text("type").notNull(),
   accountId: integer("account_id").references(() => accounts.id),
   // FINLYNQ-183/284: USD, not CAD. Every write path resolves the currency
@@ -479,14 +679,25 @@ export const loans = pgTable("loans", {
   // schedule-building caller spreads into `buildLoanSchedule`.
   //   manualSchedule: a complete user-supplied schedule; REPLACES the calculation.
   //   interestOverrides: { "YYYY-MM-DD": amount } for single calculated rows.
+  //   paymentOverrides (below): the payment for single calculated rows.
   manualSchedule: jsonb("manual_schedule").$type<Array<{ date: string; payment: number; interest: number }> | null>(),
   interestOverrides: jsonb("interest_overrides").$type<Record<string, number> | null>(),
+  // 2026-11-09 — { "YYYY-MM-DD": amount }: the whole payment made on single
+  // calculated rows. Interest stays calculated, so principal and every later
+  // balance follow. Also read through `loanScheduleExtras`.
+  paymentOverrides: jsonb("payment_overrides").$type<Record<string, number> | null>(),
   // 2026-10-12 — how the interest is worked out: 'rate' (annual_rate on the
   // balance owed, the default), 'flat' (interest_amount with EVERY payment) or
   // 'total' (interest_amount over the whole loan, spread on a declining
   // balance). Also read through `loanScheduleExtras`.
   interestMethod: text("interest_method").notNull().default("rate"),
   interestAmount: doublePrecision("interest_amount"),
+  // 2026-11-29 (GH #479): how it is repaid, 'standard' (to 0) or 'balloon'
+  // (a lump sum at the end = residual_value; a standard loan stores none).
+  repayment: text("repayment").notNull().default("standard").$type<"standard" | "balloon">(),
+  // 2026-11-29: the exact number of payments when given that way (100 weekly
+  // payments); NULL = worked out from term_months. Read through `loanScheduleExtras`.
+  paymentCount: integer("payment_count"),
   // Stream D (2026-04-24) — dual-write.
   nameCt: text("name_ct"),
   nameLookup: text("name_lookup"),
@@ -494,6 +705,8 @@ export const loans = pgTable("loans", {
   index("idx_loans_user_id").on(t.userId),
   uniqueIndex("loans_user_name_lookup_uniq").on(t.userId, t.nameLookup),
   check("loans_interest_method_check", sql`${t.interestMethod} IN ('rate','flat','total')`),
+  check("loans_repayment_check", sql`${t.repayment} IN ('standard','balloon')`),
+  check("loans_payment_count_check", sql`${t.paymentCount} IS NULL OR ${t.paymentCount} > 0`),
 ]);
 
 
@@ -532,9 +745,186 @@ export const goals = pgTable("goals", {
   // Stream D (2026-04-24) — dual-write.
   nameCt: text("name_ct"),
   nameLookup: text("name_lookup"),
+  // GH #423 (2026-11-20): 'balance' = linked balance now (default, every goal
+  // before this); 'growth' = growth since start_date. lib/goals/progress-mode.ts.
+  progressMode: text("progress_mode").notNull().default("balance"),
+  startDate: text("start_date"),
 }, (t) => [
   uniqueIndex("goals_user_name_lookup_uniq").on(t.userId, t.nameLookup),
   index("idx_goals_user_id").on(t.userId),
+  check("goals_progress_mode_check", sql`${t.progressMode} IN ('balance','growth')`),
+]);
+
+// GH #420 (2026-11-20): optional per-account logo, shown instead of the letter
+// avatar. image_ct = base64 PNG (<=128px, normalized in the browser) encrypted
+// with the user's DEK, like account names (a logo identifies the bank);
+// domain_ct = where it was fetched from, also encrypted. Cascades off accounts,
+// so account delete / Clear All Data / account deletion remove it.
+// -> lib/accounts/logo-store.ts
+export const accountLogos = pgTable("account_logos", {
+  accountId: integer("account_id").primaryKey().references(() => accounts.id, { onDelete: "cascade" }),
+  userId: text("user_id").notNull(),
+  imageCt: text("image_ct").notNull(),
+  domainCt: text("domain_ct"),
+  source: text("source").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("account_logos_user_idx").on(t.userId),
+  check("account_logos_source_check", sql`${t.source} IN ('upload','domain')`),
+]);
+
+// GH #428 (2026-11-21): payees the user marked "Not a subscription", left out
+// of the detected suggestions. payee_ct is DEK-encrypted; payee_lookup is the
+// nameLookup HMAC of the normalized payee. Store: lib/subscriptions/dismissals.ts.
+export const subscriptionDismissals = pgTable("subscription_dismissals", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  payeeCt: text("payee_ct").notNull(),
+  payeeLookup: text("payee_lookup").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("subscription_dismissals_user_lookup_uq").on(t.userId, t.payeeLookup),
+]);
+
+// GH #496 (2026-12-05): category attributes, a reporting-only grouping.
+// An attribute is a named tree the user makes ("Life area"); its values nest
+// freely; a category has at most ONE value per attribute (the assignments PK),
+// so every report grouped by an attribute adds up to the real total. Names are
+// DEK-encrypted like category names. Store: lib/category-attributes/store.ts.
+export const categoryAttributes = pgTable("category_attributes", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  nameCt: text("name_ct").notNull(),
+  nameLookup: text("name_lookup").notNull(),
+  sortOrder: integer("sort_order").notNull().default(0),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("category_attributes_user_lookup_uq").on(t.userId, t.nameLookup),
+]);
+
+export const categoryAttributeValues = pgTable("category_attribute_values", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  attributeId: integer("attribute_id").notNull().references(() => categoryAttributes.id, { onDelete: "cascade" }),
+  parentId: integer("parent_id").references((): AnyPgColumn => categoryAttributeValues.id, { onDelete: "cascade" }),
+  nameCt: text("name_ct").notNull(),
+  nameLookup: text("name_lookup").notNull(),
+  sortOrder: integer("sort_order").notNull().default(0),
+}, (t) => [
+  index("category_attribute_values_attribute_idx").on(t.attributeId),
+  index("category_attribute_values_user_idx").on(t.userId),
+]);
+
+export const categoryAttributeAssignments = pgTable("category_attribute_assignments", {
+  userId: text("user_id").notNull(),
+  categoryId: integer("category_id").notNull().references(() => categories.id, { onDelete: "cascade" }),
+  attributeId: integer("attribute_id").notNull().references(() => categoryAttributes.id, { onDelete: "cascade" }),
+  // NULL when the category is set to "Hide from reports" in this attribute.
+  valueId: integer("value_id").references(() => categoryAttributeValues.id, { onDelete: "cascade" }),
+  hidden: boolean("hidden").notNull().default(false),
+}, (t) => [
+  primaryKey({ columns: [t.categoryId, t.attributeId] }),
+  check("category_attribute_assignments_value_or_hidden_check", sql`(${t.valueId} IS NOT NULL) <> ${t.hidden}`),
+  index("category_attribute_assignments_user_idx").on(t.userId),
+  index("category_attribute_assignments_value_idx").on(t.valueId),
+]);
+
+// 2026-11-24: the payees a user typed or an assistant recorded, behind the
+// Payee field's suggestions (imports are left out). name_ct is DEK-encrypted;
+// name_lookup is the nameLookup HMAC of the normalized name. An index for
+// suggestions only: nothing totals from it. Store: lib/payees/store.ts.
+export const payees = pgTable("payees", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  nameCt: text("name_ct").notNull(),
+  nameLookup: text("name_lookup").notNull(),
+  useCount: integer("use_count").notNull().default(1),
+  lastCategoryId: integer("last_category_id").references(() => categories.id, { onDelete: "set null" }),
+  lastUsedAt: timestamp("last_used_at", { withTimezone: true }).notNull().defaultNow(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("payees_user_lookup_uq").on(t.userId, t.nameLookup),
+]);
+
+// GH #427 (2026-11-21): saved reports and saved Transactions views. One row
+// per saved view; name AND config are encrypted with the user's DEK (the
+// config holds account ids, tag names and search text). name_lookup is the
+// HMAC that keeps names unique per (user, kind). is_default marks the
+// Transactions view that opens when the page loads with no URL filters (at
+// most one per user; reports have no default).
+// -> lib/saved-views/store.ts. Migration 20261121_saved_views.sql.
+export const savedViews = pgTable("saved_views", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  kind: text("kind").notNull().$type<"report" | "transactions">(),
+  nameCt: text("name_ct").notNull(),
+  nameLookup: text("name_lookup").notNull(),
+  configCt: text("config_ct").notNull(),
+  isDefault: boolean("is_default").notNull().default(false),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("idx_saved_views_user_id").on(t.userId),
+  uniqueIndex("saved_views_user_kind_name_unique").on(t.userId, t.kind, t.nameLookup),
+  uniqueIndex("saved_views_user_default_unique").on(t.userId, t.kind).where(sql`is_default`),
+  check("saved_views_kind_check", sql`${t.kind} IN ('report','transactions')`),
+  check("saved_views_default_kind_check", sql`(NOT ${t.isDefault}) OR ${t.kind} = 'transactions'`),
+]);
+
+// Forecast Phase 2 (2026-11-25, plan/forecast-scenarios.md; migration
+// 20261125_forecast_scenarios.sql). Name + doc/result DEK-encrypted. Store:
+// src/lib/forecast/store.ts (SERVER ONLY).
+export const forecastScenarios = pgTable("forecast_scenarios", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  nameCt: text("name_ct").notNull(),
+  nameLookup: text("name_lookup").notNull(),
+  parentId: integer("parent_id").references((): AnyPgColumn => forecastScenarios.id),
+  docCt: text("doc_ct").notNull(),
+  version: integer("version").notNull().default(1),
+  updatedBy: text("updated_by").notNull().default("user").$type<"user" | "assistant">(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("idx_forecast_scenarios_user_id").on(t.userId),
+  uniqueIndex("forecast_scenarios_user_name_unique").on(t.userId, t.nameLookup),
+  index("idx_forecast_scenarios_parent_id").on(t.parentId),
+  check("forecast_scenarios_updated_by_check", sql`${t.updatedBy} IN ('user','assistant')`),
+]);
+
+export const forecastScenarioRevisions = pgTable("forecast_scenario_revisions", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  scenarioId: integer("scenario_id").notNull().references(() => forecastScenarios.id, { onDelete: "cascade" }),
+  version: integer("version").notNull(),
+  docCt: text("doc_ct").notNull(),
+  summaryCt: text("summary_ct"),
+  updatedBy: text("updated_by").notNull().default("user").$type<"user" | "assistant">(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("idx_forecast_scenario_revisions_user_id").on(t.userId),
+  index("idx_forecast_scenario_revisions_scenario").on(t.scenarioId, t.version),
+  check("forecast_scenario_revisions_updated_by_check", sql`${t.updatedBy} IN ('user','assistant')`),
+]);
+
+export const forecastSnapshots = pgTable("forecast_snapshots", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  scenarioId: integer("scenario_id").references(() => forecastScenarios.id, { onDelete: "set null" }),
+  nameCt: text("name_ct").notNull(),
+  nameLookup: text("name_lookup").notNull(),
+  resultCt: text("result_ct").notNull(),
+  configCt: text("config_ct").notNull(),
+  resultSchemaVersion: integer("result_schema_version").notNull(),
+  engineVersion: integer("engine_version").notNull(),
+  inputsAsOf: timestamp("inputs_as_of", { withTimezone: true }).notNull(),
+  createdBy: text("created_by").notNull().default("user").$type<"user" | "assistant">(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("idx_forecast_snapshots_user_id").on(t.userId),
+  uniqueIndex("forecast_snapshots_user_name_unique").on(t.userId, t.nameLookup),
+  index("idx_forecast_snapshots_scenario_id").on(t.scenarioId),
+  check("forecast_snapshots_created_by_check", sql`${t.createdBy} IN ('user','assistant')`),
 ]);
 
 // Multi-account goal linking (issue #130, 2026-05-03). JOIN grain is
@@ -546,7 +936,16 @@ export const goalAccounts = pgTable("goal_accounts", {
   userId: text("user_id").notNull(),
   goalId: integer("goal_id").notNull().references(() => goals.id, { onDelete: "cascade" }),
   accountId: integer("account_id").notNull().references(() => accounts.id, { onDelete: "cascade" }),
+  // GH #462 (2026-11-27): how much of the account this goal counts. NULL =
+  // the whole account (every link before this). 'amount' = up to
+  // allocation_value in the GOAL's currency; 'percent' = allocation_value %.
+  // Math: src/lib/goals/allocation.ts.
+  allocationKind: text("allocation_kind"),
+  allocationValue: doublePrecision("allocation_value"),
 }, (t) => [
+  check("goal_accounts_allocation_kind_check", sql`${t.allocationKind} IN ('amount','percent')`),
+  // Keep on one line with no trailing comma: tests/schema-check-parity.test.ts parses it as text.
+  check("goal_accounts_allocation_value_check", sql`(${t.allocationKind} IS NULL AND ${t.allocationValue} IS NULL) OR (${t.allocationKind} = 'amount' AND ${t.allocationValue} > 0) OR (${t.allocationKind} = 'percent' AND ${t.allocationValue} > 0 AND ${t.allocationValue} <= 100)`),
   // ON CONFLICT (goal_id, account_id, user_id) target — goals POST/PUT
   // re-point a goal's account set through an upsert. Without this the
   // upsert raises 42P10 on a db:push-built database.
@@ -839,7 +1238,7 @@ export const feedback = pgTable(
     message: text("message").notNull(),
     pageUrl: text("page_url"), // route the user was on when submitting
     appVersion: text("app_version"), // 'web' | mobile version string
-    status: text("status").notNull().default("new"), // 'new' | 'triaged' | 'resolved'
+    status: text("status").notNull().default("new"), // 'new' | 'reopened' | 'triaged' | 'resolved' (src/lib/feedback/status.ts)
     adminNote: text("admin_note"),
     // FINLYNQ-226/228 — optional single attachment on the INITIAL submission
     // (the immutable thread seed). Stored ON DISK under the DURABLE uploads root
@@ -911,9 +1310,13 @@ export const subscriptions = pgTable("subscriptions", {
   // Stream D (2026-04-24) — dual-write.
   nameCt: text("name_ct"),
   nameLookup: text("name_lookup"),
+  // Feedback #36 (2026-12-16): 'bill' (money out) or 'income' (money in).
+  // The amount stays positive; this carries the direction.
+  type: text("type").notNull().default("bill"),
 }, (t) => [
   index("idx_subscriptions_user_id").on(t.userId),
   uniqueIndex("subscriptions_user_name_lookup_uniq").on(t.userId, t.nameLookup),
+  check("subscriptions_type_check", sql`${t.type} IN ('bill', 'income')`),
 ]);
 
 export const settings = pgTable(
@@ -1136,7 +1539,78 @@ export const transactionSplits = pgTable("transaction_splits", {
   note: text("note").default(""),
   description: text("description").default(""),
   tags: text("tags").default(""),
-});
+}, (t) => [
+  index("transaction_splits_transaction_idx").on(t.transactionId),
+]);
+
+/**
+ * The SELECT behind the `transaction_category_flows` view (2026-11-16). The
+ * ONE place a transaction's split rows turn into report rows: an unsplit
+ * transaction is one row exactly as stored; a split transaction is one row
+ * per non-zero split (its own category, the parent's account/date/currency/
+ * link ids) plus a remainder row under the parent's category when the splits
+ * don't add up to the transaction. reporting_amount is shared out in
+ * proportion to amount. Every report that totals money BY CATEGORY reads the
+ * view instead of `transactions`.
+ *
+ * KEEP IN LOCKSTEP with scripts/migrations/20261116_transaction_category_flows_view.sql
+ * (tests/transaction-category-flows-view.test.ts compares the two).
+ */
+export const TRANSACTION_CATEGORY_FLOWS_SELECT = `SELECT t.id, NULL::integer AS split_id, t.user_id, t.date, t.account_id, t.category_id, t.currency,
+  CASE WHEN s.split_total IS NULL THEN t.amount ELSE t.amount - s.split_total END AS amount,
+  t.reporting_currency,
+  CASE
+    WHEN s.split_total IS NULL OR t.reporting_amount IS NULL THEN t.reporting_amount
+    WHEN t.amount <> 0 THEN t.reporting_amount * (t.amount - s.split_total) / t.amount
+    WHEN t.reporting_rate IS NOT NULL THEN t.reporting_amount - s.split_total * t.reporting_rate
+    ELSE NULL
+  END AS reporting_amount,
+  t.is_business, t.kind, t.link_id, t.trade_link_id, t.swap_link_id, t.portfolio_holding_id,
+  t.payee, t.note, t.tags, t.source, t.quantity
+FROM transactions t
+LEFT JOIN (
+  SELECT transaction_id, SUM(amount) AS split_total FROM transaction_splits GROUP BY transaction_id
+) s ON s.transaction_id = t.id
+WHERE s.split_total IS NULL OR abs(t.amount - s.split_total) >= 0.005
+UNION ALL
+SELECT t.id, sp.id AS split_id, t.user_id, t.date, t.account_id, sp.category_id, t.currency,
+  sp.amount,
+  t.reporting_currency,
+  CASE
+    WHEN t.reporting_amount IS NULL THEN NULL
+    WHEN t.amount <> 0 THEN t.reporting_amount * sp.amount / t.amount
+    WHEN t.reporting_rate IS NOT NULL THEN sp.amount * t.reporting_rate
+    ELSE NULL
+  END AS reporting_amount,
+  t.is_business, t.kind, t.link_id, t.trade_link_id, t.swap_link_id, t.portfolio_holding_id,
+  t.payee, t.note, t.tags, t.source, t.quantity
+FROM transaction_splits sp
+JOIN transactions t ON t.id = sp.transaction_id
+WHERE sp.amount <> 0`;
+
+export const transactionCategoryFlows = pgView("transaction_category_flows", {
+  id: integer("id").notNull(),
+  splitId: integer("split_id"),
+  userId: text("user_id").notNull(),
+  date: text("date").notNull(),
+  accountId: integer("account_id"),
+  categoryId: integer("category_id"),
+  currency: text("currency").notNull(),
+  amount: doublePrecision("amount").notNull(),
+  reportingCurrency: text("reporting_currency"),
+  reportingAmount: doublePrecision("reporting_amount"),
+  isBusiness: integer("is_business"),
+  kind: text("kind"),
+  linkId: text("link_id"),
+  tradeLinkId: text("trade_link_id"),
+  swapLinkId: text("swap_link_id"),
+  portfolioHoldingId: integer("portfolio_holding_id"),
+  payee: text("payee"),
+  note: text("note"),
+  tags: text("tags"),
+  source: text("source"),
+  quantity: doublePrecision("quantity"),
+}).as(sql.raw(TRANSACTION_CATEGORY_FLOWS_SELECT));
 
 // ─── OAuth 2.1 Tables ──────────────────────────────────────────────────────
 
@@ -1384,6 +1858,8 @@ export const stagedTransactions = pgTable("staged_transactions", {
   // OFX FITID — bank-supplied transaction id. Carried through staging so
   // dedup at approve time can match the same key the import-pipeline uses.
   fitId: text("fit_id"),
+  // GH #464 — merchant category code from the feed (plain text, 4 digits).
+  merchantCategoryCode: text("merchant_category_code"),
   // Transfer pairing (tx_type='R'):
   //   - peer_staged_id: when both legs are in staging (e.g. a brokerage CSV
   //     that includes both sides). Self-FK; DEFERRABLE INITIALLY DEFERRED
@@ -1426,6 +1902,15 @@ export const stagedTransactions = pgTable("staged_transactions", {
   index("idx_staged_tx_import_dedup").on(t.stagedImportId, t.dedupStatus),
   index("idx_staged_tx_user_row_status").on(t.userId, t.rowStatus),
   index("idx_staged_tx_user_tier").on(t.userId, t.encryptionTier),
+  // FK lookups: deleting a transaction (SET NULL) or a staged row (self-FK)
+  // scans for children by these columns; unindexed, every delete was a full
+  // table scan per parent row (20261101_fk_lookup_indexes.sql).
+  index("idx_staged_tx_linked_transaction")
+    .on(t.linkedTransactionId)
+    .where(sql`${t.linkedTransactionId} IS NOT NULL`),
+  index("idx_staged_tx_peer_staged")
+    .on(t.peerStagedId)
+    .where(sql`${t.peerStagedId} IS NOT NULL`),
   // ─── CHECK constraints — mirror of the migration chain ───
   // Adding one in a migration means declaring it here in the SAME commit;
   // tests/schema-check-parity.test.ts fails the build otherwise.
@@ -1548,6 +2033,9 @@ export const bankTransactions = pgTable("bank_transactions", {
   importHash: text("import_hash").notNull(),
   occurrenceIndex: integer("occurrence_index").notNull().default(0),
   fitId: text("fit_id"),
+  // GH #464 — merchant category code from the feed (plain text, 4 digits).
+  // Written on INSERT only, like the other content columns.
+  merchantCategoryCode: text("merchant_category_code"),
   date: text("date").notNull(), // YYYY-MM-DD, matches transactions.date
   amount: doublePrecision("amount").notNull(),
   currency: text("currency").notNull(),
@@ -1605,6 +2093,13 @@ export const bankTransactions = pgTable("bank_transactions", {
   uploadBatchId: uuid("upload_batch_id").references(() => bankUploadBatches.id, {
     onDelete: "set null",
   }),
+  // GH #492 — set aside: never recorded, never counted as waiting, never
+  // matched in Reconcile. The ROW stays, so the import dedup (hash / fit_id)
+  // still finds it and a later sync can't bring it back. 'rule' = a rule with
+  // the skip_row action matched it; 'deleted' = the user deleted it (or the
+  // Auto-pilot transaction recorded from it). NULL = a normal row.
+  ignoredAt: timestamp("ignored_at", { withTimezone: true }),
+  ignoredReason: text("ignored_reason"),
 }, (table) => ({
   // upsertBankTransaction (src/lib/bank-ledger.ts) does `ON CONFLICT (user_id,
   // account_id, import_hash, occurrence_index)` and a separate manual
@@ -1634,11 +2129,17 @@ export const bankTransactions = pgTable("bank_transactions", {
   idxBankTransactionsUploadBatch: index("idx_bank_transactions_upload_batch")
     .on(table.uploadBatchId)
     .where(sql`${table.uploadBatchId} IS NOT NULL`),
+  // FK lookup: deleting a staged import (SET NULL) scans for its lineage rows
+  // by this column (20261101_fk_lookup_indexes.sql).
+  idxBankTxOriginalStagedImport: index("idx_bank_tx_original_staged_import")
+    .on(table.originalStagedImportId)
+    .where(sql`${table.originalStagedImportId} IS NOT NULL`),
   // ─── CHECK constraints — mirror of the migration chain ───
   // Adding one in a migration means declaring it here in the SAME commit;
   // tests/schema-check-parity.test.ts fails the build otherwise.
   bankTransactionsEncryptionTierCheck: check("bank_transactions_encryption_tier_check", sql`${table.encryptionTier} IN ('service','user')`),
   bankTransactionsSourceCheck: check("bank_transactions_source_check", sql`${table.source} IN ('import','connector','backup_restore')`),
+  bankTransactionsIgnoredReasonCheck: check("bank_transactions_ignored_reason_check", sql`${table.ignoredReason} IN ('rule','deleted')`),
 }));
 
 // ─── simplefin_pending_transactions — refreshed snapshot of PENDING feed rows ──
@@ -1668,6 +2169,70 @@ export const simplefinPendingTransactions = pgTable("simplefin_pending_transacti
   syncedAt: timestamp("synced_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
   index("simplefin_pending_user_account_idx").on(t.userId, t.accountId),
+]);
+
+// ─── simplefin_holding_snapshots — shares per symbol per sync (GH #511) ────────
+//
+// Written by the SimpleFIN sync from the Bridge's `holdings` list; read when a
+// rule records an amount-only row as a buy/sell, to work out the share count
+// (src/lib/external-import/simplefin-holdings.ts). The symbol is stored only as
+// its per-user HMAC (same hash as portfolio_holdings.symbol_lookup). One row per
+// account, symbol and day. Not in the backup; deleted with the user/account.
+export const simplefinHoldingSnapshots = pgTable("simplefin_holding_snapshots", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  accountId: integer("account_id")
+    .notNull()
+    .references(() => accounts.id, { onDelete: "cascade" }),
+  symbolLookup: text("symbol_lookup").notNull(),
+  shares: doublePrecision("shares").notNull(),
+  marketValue: doublePrecision("market_value"),
+  asOf: text("as_of").notNull(),
+  syncedAt: timestamp("synced_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("simplefin_holding_snapshots_uniq").on(t.userId, t.accountId, t.symbolLookup, t.asOf),
+]);
+
+// ─── user_passkeys + passkey_devices — passkey sign-in (GH #501) ──────────────
+//
+// A passkey row holds the WebAuthn public key and counter. `dek_wrapped` is the
+// data key wrapped with the passkey's PRF output (wrapDEKForSecret, as MCP
+// tokens do); NULL when the authenticator has no PRF. passkey_devices is the
+// fallback: a per-browser random secret in an HttpOnly cookie, stored here only
+// as its hash plus the data key wrapped with it. src/lib/auth/passkeys.ts.
+export const userPasskeys = pgTable("user_passkeys", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  credentialId: text("credential_id").notNull(),
+  publicKey: text("public_key").notNull(),
+  counter: bigint("counter", { mode: "number" }).notNull().default(0),
+  transports: text("transports"),
+  name: text("name").notNull().default("Passkey"),
+  backedUp: boolean("backed_up").notNull().default(false),
+  dekWrapped: text("dek_wrapped"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+}, (t) => [
+  uniqueIndex("user_passkeys_credential_id_uniq").on(t.credentialId),
+  index("user_passkeys_user_idx").on(t.userId),
+]);
+
+export const passkeyDevices = pgTable("passkey_devices", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  secretHash: text("secret_hash").notNull(),
+  dekWrapped: text("dek_wrapped").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+}, (t) => [
+  uniqueIndex("passkey_devices_secret_hash_uniq").on(t.secretHash),
+  index("passkey_devices_user_idx").on(t.userId),
 ]);
 
 // ─── transaction_bank_links — many-to-many between transactions and bank_transactions
@@ -2058,6 +2623,21 @@ export const adminAudit = pgTable("admin_audit", {
 }, (t) => [
   index("admin_audit_admin_user_id_idx").on(t.adminUserId, t.createdAt.desc().nullsFirst()),
   index("admin_audit_target_user_id_idx").on(t.targetUserId, t.createdAt.desc().nullsFirst()),
+]);
+
+// ─── MFA recovery codes (GH #500) ──────────────────────────────────────────
+//
+// One-time codes that stand in for an authenticator code. Only a SHA-256 hash
+// is stored (src/lib/auth/recovery-codes.ts); `used_at` marks a spent code.
+// Read and written only through src/lib/auth/recovery-codes-store.ts.
+export const mfaRecoveryCodes = pgTable("mfa_recovery_codes", {
+  id: serial("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  codeHash: text("code_hash").notNull(),
+  usedAt: timestamp("used_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("mfa_recovery_codes_user_hash_uq").on(t.userId, t.codeHash),
 ]);
 
 // ─── Revoked JWT jtis ───────────────────────────────────────────────────────

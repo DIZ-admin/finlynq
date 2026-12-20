@@ -42,7 +42,10 @@ export type DashboardData = {
   displayCurrency?: string;
 };
 
-export type HealthExclusion = { name: string; reason: string; detail: string };
+/** A health sentence as a `serverText.health` message key (see HealthText in src/lib/financial-health.ts). */
+export type HealthText = { key: string; values?: Record<string, string | number>; caveat?: string };
+
+export type HealthExclusion = { name: string; reason: string; detail: string; detailText?: HealthText };
 
 export type HealthTotals = {
   totalIncome3m?: { amount: number; currency: string; type: string };
@@ -58,10 +61,16 @@ export type HealthTotals = {
   ageOfMoneyTrendDays?: number;
 };
 
+/** GH #477: asset accounts as the emergency fund sees them (balances in the reporting currency). */
+export type EmergencyFundData = {
+  accounts: Array<{ accountId: number; balance: number; counted: boolean; automatic: boolean; setting: boolean | null; archived: boolean }>;
+  monthlyExpenses: number;
+};
+
 export type HealthData = {
   score: number;
   grade: string;
-  components: { name: string; score: number; weight: number; weighted: number; detail: string }[];
+  components: { name: string; score: number; weight: number; weighted: number; detail: string; detailText?: HealthText }[];
   excludedComponents?: HealthExclusion[];
   reportingCurrency?: string;
   totals?: HealthTotals;
@@ -79,6 +88,16 @@ export type HealthData = {
    */
   netWorthBasis?: "market" | "ledger";
   netWorthNote?: string;
+  /** `netWorthNote` as a message key, for the translated UI. */
+  netWorthNoteText?: HealthText;
+  /** Optional: an older server omits it, and the Emergency Fund line is then not clickable. */
+  emergencyFund?: EmergencyFundData;
+};
+
+export type SpotlightText = {
+  key: string;
+  values?: Record<string, string | number>;
+  money?: Record<string, number>;
 };
 
 export type SpotlightItem = {
@@ -88,6 +107,8 @@ export type SpotlightItem = {
   title: string;
   description: string;
   actionUrl: string;
+  /** Title/description as `dashboard.actionCenter.items` keys (see lib/spotlight.ts). */
+  text?: { title: SpotlightText; description: SpotlightText };
   amount?: number;
   /**
    * Currency of `amount` and of the figures inside `description` — always the
@@ -125,8 +146,18 @@ export type MonthlyData = {
 };
 
 export type InsightsData = {
+  /** GH #457 — the months Top Merchants + Category Trends cover. */
+  period?: { key: string; label: string; previousLabel: string; from: string; to: string };
+  displayCurrency?: string;
+  payeesLocked?: boolean;
   anomalies: { category: string; currentMonth: number; average: number; percentAbove: number; severity: string }[];
-  trends: { category: string; trend: string; changePercent: number }[];
+  trends: {
+    category: string;
+    trend: string;
+    changePercent: number | null;
+    currentTotal?: number;
+    previousTotal?: number;
+  }[];
   topMerchants: { payee: string; totalSpent: number; count: number }[];
   spendingByDay: { day: string; total: number; count: number }[];
 };

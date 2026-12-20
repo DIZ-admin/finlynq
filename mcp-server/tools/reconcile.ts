@@ -60,6 +60,8 @@ import {
 import {
   bucketSuggestions,
 } from "../../src/lib/reconcile/bucket-suggestions";
+import { runReconcileCompute } from "../../src/lib/reconcile/compute-limiter";
+import { setBankRowsAside } from "../../src/lib/reconcile/set-aside-bank-rows";
 import {
   materializeBankRowAsTransaction,
 } from "../../src/lib/reconcile/materialize-transaction";
@@ -153,34 +155,37 @@ export function registerReconcileTools(server: McpServer, ctx: PgToolContext) {
         "reconcile(op:suggest) requires an unlocked DEK to decrypt payees for matching. Re-login to refresh your session.",
       );
     }
-    // Cross-tenant guard — 404-equivalent without leaking existence.
-    const acct = await q(
-      db,
-      sql`SELECT id FROM accounts WHERE id = ${accountId} AND user_id = ${userId} LIMIT 1`,
-    );
-    if (!acct.length) return err("Not found");
+    // Per-user limit on engine runs, shared with the web route (compute-limiter.ts).
+    return runReconcileCompute(userId, async () => {
+      // Cross-tenant guard — 404-equivalent without leaking existence.
+      const acct = await q(
+        db,
+        sql`SELECT id FROM accounts WHERE id = ${accountId} AND user_id = ${userId} LIMIT 1`,
+      );
+      if (!acct.length) return err("Not found");
 
-    const thresholds = await loadReconcileThresholds();
-    const lookbackMin =
-      lookbackDays != null
-        ? new Date(Date.now() - lookbackDays * 86_400_000)
-            .toISOString()
-            .slice(0, 10)
-        : null;
-    const result = await computeReconcileForAccount({
-      userId,
-      dek,
-      accountId,
-      thresholds,
-      dateMin: dateMin ?? lookbackMin,
-      dateMax: dateMax ?? null,
+      const thresholds = await loadReconcileThresholds();
+      const lookbackMin =
+        lookbackDays != null
+          ? new Date(Date.now() - lookbackDays * 86_400_000)
+              .toISOString()
+              .slice(0, 10)
+          : null;
+      const result = await computeReconcileForAccount({
+        userId,
+        dek,
+        accountId,
+        thresholds,
+        dateMin: dateMin ?? lookbackMin,
+        dateMax: dateMax ?? null,
+      });
+      // FINLYNQ-271 phase 3 — rollups-first: PREPEND the three decision buckets
+      // (exact / fuzzy / noMatch / alreadyLinked) so an agent can act per bucket.
+      // Additive — every legacy key below is byte-identical; buckets is a pure
+      // re-grouping of suggestions/bankOnly/linked (no engine change).
+      const buckets = bucketSuggestions(result, thresholds);
+      return dataResponse({ buckets, ...result, thresholds });
     });
-    // FINLYNQ-271 phase 3 — rollups-first: PREPEND the three decision buckets
-    // (exact / fuzzy / noMatch / alreadyLinked) so an agent can act per bucket.
-    // Additive — every legacy key below is byte-identical; buckets is a pure
-    // re-grouping of suggestions/bankOnly/linked (no engine change).
-    const buckets = bucketSuggestions(result, thresholds);
-    return dataResponse({ buckets, ...result, thresholds });
   }
 
   // ── reconcile op: accept — lifted VERBATIM from accept_reconcile_suggestions ─
@@ -318,7 +323,11 @@ export function registerReconcileTools(server: McpServer, ctx: PgToolContext) {
       }
       return err(result.message);
     }
-    return dataResponse({ mode: "category", transactionId: result.transactionId });
+    return dataResponse({
+      mode: "category",
+      transactionId: result.transactionId,
+      ...(result.warning ? { warning: result.warning } : {}),
+    });
   }
 
   // ── reconcile op: apply_rules — lifted VERBATIM from apply_rules_to_bank_rows ─
@@ -449,7 +458,7 @@ export function registerReconcileTools(server: McpServer, ctx: PgToolContext) {
           .int()
           .positive()
           .optional()
-          .describe("Category mode: stamp this category on the new tx (sign-vs-category enforced)."),
+          .describe("Category mode: stamp this category on the new tx. An amount whose sign is unusual for the category is still booked; the response carries a warning."),
         accountId: z
           .number()
           .int()
@@ -593,6 +602,7 @@ export function registerReconcileTools(server: McpServer, ctx: PgToolContext) {
   }
 
   // ── manage_bank_ledger op: delete_row — from delete_bank_transaction ────────
+  // GH #492: the row is SET ASIDE (kept as a tombstone), see below.
   // Destructive. Remove a single bank-ledger row by id (the canonical companion
   // to find_duplicates: surface the dupes, then delete the extras). Cascade is
   // wired at the DB level — transaction_bank_links.bank_transaction_id is ON
@@ -641,11 +651,11 @@ export function registerReconcileTools(server: McpServer, ctx: PgToolContext) {
       });
     }
 
-    // Single owner-scoped delete. DB cascade removes the link rows and nulls
-    // the transactions FK; no manual cleanup needed.
-    await db.execute(
-      sql`DELETE FROM bank_transactions WHERE id = ${bankTransactionId} AND user_id = ${userId}`,
-    );
+    // GH #492 — set the row aside instead of erasing it: unlinked, out of
+    // Reconcile and every count, but still found by the import dedup so a bank
+    // feed re-sending it can't create it again (the same rule as the web's
+    // DELETE /api/bank-transactions/[bankId]).
+    await setBankRowsAside(db, userId, [bankTransactionId], "deleted", { unlink: true });
 
     // The lineage FK on `transactions` changed (cleared) — invalidate the
     // per-user tx cache so reads don't serve stale linkage. Per CLAUDE.md:
@@ -748,7 +758,7 @@ export function registerReconcileTools(server: McpServer, ctx: PgToolContext) {
           .number()
           .describe("The bank's reported balance on `date` (maps to the bank_daily_balances.balance column)."),
         currency: supportedCurrencyEnum.describe(
-          "ISO 4217 currency of the anchor (issue #206: full SUPPORTED_CURRENCIES list).",
+          "ISO 4217 currency of the anchor.",
         ),
       }),
       z.object({

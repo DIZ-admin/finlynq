@@ -6,6 +6,7 @@ import { decryptName } from "@/lib/crypto/encrypted-columns";
 import { getDisplayCurrency, getRateMap, convertWithRateMap } from "@/lib/fx-service";
 import { selfHealReportingAmounts } from "@/lib/fx/reporting-amount";
 import { parseAccountIdsParam, ACCOUNT_IDS_PARAM } from "@/lib/reports/account-filter";
+import { flowIdIn, parseTagParam, transactionIdsWithTag } from "@/lib/reports/tag-filter";
 
 export async function GET(request: NextRequest) {
   const auth = await requireAuth(request); if (!auth.authenticated) return auth.response;
@@ -19,6 +20,17 @@ export async function GET(request: NextRequest) {
   const year2 = parseInt(params.get("year2") ?? String(currentYear), 10);
   // Reports-page account scoping. `null` = every account (see account-filter.ts).
   const accountIds = parseAccountIdsParam(params.get(ACCOUNT_IDS_PARAM));
+  // GH #427: one tag, exact match, found on decrypted tags (reports/tag-filter.ts).
+  const tag = parseTagParam(params.get("tag"));
+  const tagCondition = tag
+    ? flowIdIn(
+        await transactionIdsWithTag(userId, dek, tag, {
+          startDate: `${Math.min(year1, year2)}-01-01`,
+          endDate: `${Math.max(year1, year2)}-12-31`,
+          accountIds,
+        }),
+      )
+    : null;
 
   // Currency rework Phase 3 — convert to the display currency, preferring the
   // STORED per-row historical reporting_amount with an on-the-fly fallback.
@@ -53,19 +65,20 @@ export async function GET(request: NextRequest) {
         categoryNameCt: schema.categories.nameCt,
         categoryType: schema.categories.type,
         categoryGroup: schema.categories.group,
-        currency: schema.transactions.currency,
-        reportingCurrency: schema.transactions.reportingCurrency,
-        totalAmount: sql<number>`SUM(${schema.transactions.amount})`,
-        totalReporting: sql<number | null>`SUM(${schema.transactions.reportingAmount})`,
+        currency: schema.transactionCategoryFlows.currency,
+        reportingCurrency: schema.transactionCategoryFlows.reportingCurrency,
+        totalAmount: sql<number>`SUM(${schema.transactionCategoryFlows.amount})`,
+        totalReporting: sql<number | null>`SUM(${schema.transactionCategoryFlows.reportingAmount})`,
       })
-      .from(schema.transactions)
-      .leftJoin(schema.categories, eq(schema.transactions.categoryId, schema.categories.id))
+      .from(schema.transactionCategoryFlows)
+      .leftJoin(schema.categories, eq(schema.transactionCategoryFlows.categoryId, schema.categories.id))
       .where(
         and(
-          eq(schema.transactions.userId, userId),
-          gte(schema.transactions.date, `${year}-01-01`),
-          lte(schema.transactions.date, `${year}-12-31`),
-          ...(accountIds ? [inArray(schema.transactions.accountId, accountIds)] : []),
+          eq(schema.transactionCategoryFlows.userId, userId),
+          gte(schema.transactionCategoryFlows.date, `${year}-01-01`),
+          lte(schema.transactionCategoryFlows.date, `${year}-12-31`),
+          ...(accountIds ? [inArray(schema.transactionCategoryFlows.accountId, accountIds)] : []),
+          ...(tagCondition ? [tagCondition] : []),
         )
       )
       .groupBy(
@@ -73,8 +86,8 @@ export async function GET(request: NextRequest) {
         schema.categories.nameCt,
         schema.categories.type,
         schema.categories.group,
-        schema.transactions.currency,
-        schema.transactions.reportingCurrency,
+        schema.transactionCategoryFlows.currency,
+        schema.transactionCategoryFlows.reportingCurrency,
       )
       .all();
     const byCat = new Map<string | number, {
@@ -108,29 +121,30 @@ export async function GET(request: NextRequest) {
   async function getMonthlyTotals(year: number) {
     const rows = await db
       .select({
-        month: sql<string>`SUBSTR(${schema.transactions.date}, 6, 2)`,
+        month: sql<string>`SUBSTR(${schema.transactionCategoryFlows.date}, 6, 2)`,
         categoryType: schema.categories.type,
-        currency: schema.transactions.currency,
-        reportingCurrency: schema.transactions.reportingCurrency,
-        totalAmount: sql<number>`SUM(${schema.transactions.amount})`,
-        totalReporting: sql<number | null>`SUM(${schema.transactions.reportingAmount})`,
+        currency: schema.transactionCategoryFlows.currency,
+        reportingCurrency: schema.transactionCategoryFlows.reportingCurrency,
+        totalAmount: sql<number>`SUM(${schema.transactionCategoryFlows.amount})`,
+        totalReporting: sql<number | null>`SUM(${schema.transactionCategoryFlows.reportingAmount})`,
       })
-      .from(schema.transactions)
-      .leftJoin(schema.categories, eq(schema.transactions.categoryId, schema.categories.id))
+      .from(schema.transactionCategoryFlows)
+      .leftJoin(schema.categories, eq(schema.transactionCategoryFlows.categoryId, schema.categories.id))
       .where(
         and(
-          eq(schema.transactions.userId, userId),
-          gte(schema.transactions.date, `${year}-01-01`),
-          lte(schema.transactions.date, `${year}-12-31`),
+          eq(schema.transactionCategoryFlows.userId, userId),
+          gte(schema.transactionCategoryFlows.date, `${year}-01-01`),
+          lte(schema.transactionCategoryFlows.date, `${year}-12-31`),
           sql`${schema.categories.type} IN ('I', 'E')`,
-          ...(accountIds ? [inArray(schema.transactions.accountId, accountIds)] : []),
+          ...(accountIds ? [inArray(schema.transactionCategoryFlows.accountId, accountIds)] : []),
+          ...(tagCondition ? [tagCondition] : []),
         )
       )
       .groupBy(
-        sql`SUBSTR(${schema.transactions.date}, 6, 2)`,
+        sql`SUBSTR(${schema.transactionCategoryFlows.date}, 6, 2)`,
         schema.categories.type,
-        schema.transactions.currency,
-        schema.transactions.reportingCurrency,
+        schema.transactionCategoryFlows.currency,
+        schema.transactionCategoryFlows.reportingCurrency,
       )
       .all();
     return rows.map((r) => ({ month: r.month, categoryType: r.categoryType, total: convertGroup(r) }));
@@ -151,8 +165,9 @@ export async function GET(request: NextRequest) {
   const cat2Map = new Map(cat2.map((c) => [c.categoryName, c.total]));
 
   const categories = Array.from(allCategories).map((name) => {
-    const y1 = Math.abs(cat1Map.get(name) ?? 0);
-    const y2 = Math.abs(cat2Map.get(name) ?? 0);
+    // Spending = -(signed sum); refunds reduce it (never Math.abs).
+    const y1 = -(cat1Map.get(name) ?? 0);
+    const y2 = -(cat2Map.get(name) ?? 0);
     const change = y1 > 0 ? Math.round(((y2 - y1) / y1) * 10000) / 100 : y2 > 0 ? 100 : 0;
     return {
       name,
@@ -171,7 +186,7 @@ export async function GET(request: NextRequest) {
       const m = row.month;
       if (!map[m]) map[m] = { income: 0, expenses: 0 };
       if (row.categoryType === "I") map[m].income += row.total;
-      else if (row.categoryType === "E") map[m].expenses += Math.abs(row.total);
+      else if (row.categoryType === "E") map[m].expenses -= row.total;
     }
     return map;
   }
@@ -190,5 +205,5 @@ export async function GET(request: NextRequest) {
     };
   });
 
-  return NextResponse.json({ year1, year2, displayCurrency, categories, monthly });
+  return NextResponse.json({ year1, year2, displayCurrency, tag, tagLocked: !!tag && !dek, categories, monthly });
 }

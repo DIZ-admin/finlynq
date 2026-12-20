@@ -18,7 +18,9 @@
  *
  * `recordEmailInboxRow` is the SINGLE materialize path — the auto-sweep AND the
  * manual "Record" click in the Email tab both call it, so the dedup +
- * sign/investment/ownership guards + bank-ledger promotion can't diverge.
+ * investment/ownership guards + bank-ledger promotion can't diverge. A sign
+ * that doesn't match the category (a refund in an expense category, a
+ * reversal in an income one) is a WARNING, never a refusal (2026-10-15).
  *
  * Auto-record is gated on a SENDER/SUBJECT RULE MATCH — the v1 anti-spoof
  * posture (Mailpit doesn't verify SPF/DKIM). Without a matching auto-rule an
@@ -29,14 +31,24 @@ import { and, eq, gte, lte } from "drizzle-orm";
 import { db, schema } from "@/db";
 import { encryptField, tryDecryptField } from "@/lib/crypto/envelope";
 import { decryptStaged } from "@/lib/crypto/staging-envelope";
+import { encryptStagingMeta, type EncryptionTier } from "@/lib/crypto/staging-metadata";
 import { generateImportHash, checkDuplicates } from "@/lib/import-hash";
 import { upsertBankTransaction } from "@/lib/bank-ledger";
 import { createTransferPair } from "@/lib/transfer";
 import { validateSignVsCategoryById } from "@/lib/transactions/sign-category-invariant";
 import { invalidateUser } from "@/lib/mcp/user-tx-cache";
-import { loadActiveEmailRules, firstMatchingRule } from "@/lib/email-rules/load";
+import {
+  loadActiveEmailRules,
+  firstMatchingRule,
+  type ActiveEmailRule,
+} from "@/lib/email-rules/load";
 import { applyEmailTransform, type EmailTransform } from "@/lib/email-import/apply-transform";
-import { htmlToText } from "@/lib/email-import/parse-body";
+import {
+  htmlToText,
+  parseEmailBody,
+  refreshedPayee,
+  type ParseEmailBodyInput,
+} from "@/lib/email-import/parse-body";
 import {
   findStrictLedgerDuplicate,
   shiftDays,
@@ -64,6 +76,8 @@ export interface RecordEmailResult {
   /** For possible_duplicate — the existing transaction it matched. */
   duplicateOfTransactionId?: number;
   reason?: string;
+  /** Set when the amount's sign is unusual for the category (recorded anyway). */
+  warning?: string;
 }
 
 // Per-user in-flight guard (HMR-safe via globalThis), mirrors tryBeginRebuild.
@@ -123,6 +137,7 @@ export async function processPendingInboxEmails(
         stagedImportId: schema.emailInbox.stagedImportId,
         encryptionTier: schema.emailInbox.encryptionTier,
         parseConfidence: schema.emailInbox.parseConfidence,
+        receivedAt: schema.emailInbox.receivedAt,
       })
       .from(schema.emailInbox)
       .where(
@@ -138,12 +153,6 @@ export async function processPendingInboxEmails(
 
     for (const row of rows) {
       try {
-        // Only HIGH-confidence candidates auto-record; low/unparseable stay.
-        if (row.parseConfidence !== "high") {
-          result.needsReview += 1;
-          continue;
-        }
-
         const fromAddress = decodeInbox(row.encryptionTier, dek, row.fromAddress);
         const subject = decodeInbox(row.encryptionTier, dek, row.subject);
         // body / payee / amount for the new condition fields.
@@ -157,6 +166,7 @@ export async function processPendingInboxEmails(
         if (row.stagedImportId) {
           const cand = await db
             .select({
+              id: schema.stagedTransactions.id,
               amount: schema.stagedTransactions.amount,
               payee: schema.stagedTransactions.payee,
               encryptionTier: schema.stagedTransactions.encryptionTier,
@@ -167,7 +177,19 @@ export async function processPendingInboxEmails(
           if (cand[0]) {
             amount = cand[0].amount;
             payee = decodeStaged(cand[0].encryptionTier, dek, cand[0].payee);
+            payee = await refreshSubjectPayee(dek, cand[0], payee, {
+              text: bodyText,
+              html: bodyHtml,
+              subject,
+              receivedDate: row.receivedAt.toISOString().slice(0, 10),
+            });
           }
+        }
+
+        // Only HIGH-confidence candidates auto-record; low/unparseable stay.
+        if (row.parseConfidence !== "high") {
+          result.needsReview += 1;
+          continue;
         }
 
         const rule = firstMatchingRule(rules, { fromAddress, subject, body, payee, amount });
@@ -192,23 +214,15 @@ export async function processPendingInboxEmails(
           continue;
         }
 
-        const recorded = await recordEmailInboxRow(userId, dek, row.id, {
-          accountId: rule.accountId,
-          categoryId: rule.categoryId,
-          // FINLYNQ-189 — transfer rules record a transfer (category ignored).
-          transferDestAccountId: rule.transferDestAccountId,
-          // NULL ⇒ fall back to the account currency in recordEmailInboxRow.
-          currencyOverride: rule.currency,
-          matchedRuleId: rule.id,
-          finalAction: "auto_recorded",
-          // Auto-record never force-creates over a strict ledger duplicate —
-          // it holds the row at needs_review for the user to resolve.
-          transform: {
-            flipSign: rule.flipSign,
-            dateSource: rule.dateSource,
-            payeeOverride: rule.payeeOverride,
-          },
-        });
+        // Auto-record never force-creates over a strict ledger duplicate — it
+        // holds the row at needs_review; the Email tab shows the hold and
+        // offers "Record anyway" (recordWithMatchedRule).
+        const recorded = await recordEmailInboxRow(
+          userId,
+          dek,
+          row.id,
+          ruleRecordOptions(rule, "auto_recorded"),
+        );
         if (recorded.status === "recorded") result.autoRecorded += 1;
         else if (recorded.status === "duplicate") result.duplicateSkipped += 1;
         else if (recorded.status === "possible_duplicate") result.possibleDuplicates += 1;
@@ -231,7 +245,7 @@ export async function processPendingInboxEmails(
  * Materialize one body email into the ledger. Shared by the auto-sweep and the
  * manual "Record" click. Loads the staged candidate, recomputes the import_hash
  * with the resolved account, dedups against bank_transactions, runs the
- * sign/investment/ownership guards, promotes to the bank ledger, and writes the
+ * investment/ownership guards (sign-vs-category only warns), promotes to the bank ledger, and writes the
  * categorized transaction + primary link. Updates the email_inbox action.
  */
 export async function recordEmailInboxRow(
@@ -332,6 +346,7 @@ export async function recordEmailInboxRow(
     eff.amount,
   );
   if (!guard.ok) return { status: "invalid", reason: guard.reason };
+  const signWarning = guard.warning;
 
   // Recorded currency: rule override → account currency → USD last-ditch. The
   // body-parsed currency (a bare `$` ⇒ USD) is deliberately NOT used — a CAD
@@ -438,7 +453,169 @@ export async function recordEmailInboxRow(
     .set({ action: opts.finalAction, recordedTransactionId: txId })
     .where(eq(schema.emailInbox.id, inboxId));
   await markStagedImported(inbox.stagedImportId, cand.id);
-  return { status: "recorded", transactionId: txId };
+  return { status: "recorded", transactionId: txId, ...(signWarning ? { warning: signWarning } : {}) };
+}
+
+type RecordEmailOptions = Parameters<typeof recordEmailInboxRow>[3];
+
+/**
+ * How an email rule records: its account, category or transfer destination,
+ * currency and field mapping. One builder for the sweep's auto-record and the
+ * Email tab's "record with rule", so the two can't drift apart.
+ */
+export function ruleRecordOptions(
+  rule: Pick<
+    ActiveEmailRule,
+    | "id"
+    | "accountId"
+    | "categoryId"
+    | "transferDestAccountId"
+    | "currency"
+    | "flipSign"
+    | "dateSource"
+    | "payeeOverride"
+  >,
+  finalAction: RecordEmailOptions["finalAction"],
+  force = false,
+): RecordEmailOptions {
+  return {
+    accountId: rule.accountId,
+    categoryId: rule.categoryId,
+    // FINLYNQ-189 — transfer rules record a transfer (category ignored).
+    transferDestAccountId: rule.transferDestAccountId,
+    // NULL ⇒ fall back to the account currency in recordEmailInboxRow.
+    currencyOverride: rule.currency,
+    matchedRuleId: rule.id,
+    finalAction,
+    force,
+    transform: {
+      flipSign: rule.flipSign,
+      dateSource: rule.dateSource,
+      payeeOverride: rule.payeeOverride,
+    },
+  };
+}
+
+/** The active rule stamped on a waiting body email, with the email's row. */
+async function loadMatchedRule(userId: string, dek: Buffer, inboxId: string) {
+  const rows = await db
+    .select({
+      matchedRuleId: schema.emailInbox.matchedRuleId,
+      action: schema.emailInbox.action,
+      sourceKind: schema.emailInbox.sourceKind,
+      stagedImportId: schema.emailInbox.stagedImportId,
+      receivedAt: schema.emailInbox.receivedAt,
+    })
+    .from(schema.emailInbox)
+    .where(and(eq(schema.emailInbox.id, inboxId), eq(schema.emailInbox.userId, userId)))
+    .limit(1);
+  const inbox = rows[0];
+  if (!inbox || inbox.matchedRuleId == null) return null;
+  const rule = (await loadActiveEmailRules(userId, dek)).find((r) => r.id === inbox.matchedRuleId);
+  return rule ? { inbox, rule } : null;
+}
+
+/**
+ * Record a waiting email with the rule that matched it, exactly as the sweep
+ * would. `force` books it even when it looks like a ledger duplicate: the hold
+ * compares only account, amount and date, so two real purchases of the same
+ * amount a few days apart (or two merchants charging the same) are held too.
+ */
+export async function recordWithMatchedRule(
+  userId: string,
+  dek: Buffer,
+  inboxId: string,
+  force: boolean,
+): Promise<RecordEmailResult> {
+  const matched = await loadMatchedRule(userId, dek, inboxId);
+  if (!matched) return { status: "invalid", reason: "no_matched_rule" };
+  return recordEmailInboxRow(
+    userId,
+    dek,
+    inboxId,
+    ruleRecordOptions(matched.rule, "manually_recorded", force),
+  );
+}
+
+export interface MatchedRuleHold {
+  ruleId: number;
+  ruleName: string;
+  mode: "auto" | "review";
+  /** The account the rule records into. */
+  accountId: number;
+  /** The rule has a category or transfer destination, so it can record alone. */
+  canRecord: boolean;
+  /** The existing transaction the strict duplicate check holds this email
+   *  against (same account, amount ±$0.01, date ±4 days), or null. */
+  duplicate: { transactionId: number; date: string; amount: number; payee: string | null } | null;
+}
+
+/**
+ * Why a waiting email that a rule matched was not recorded, for the Email tab.
+ * Null when no active rule is stamped on it.
+ */
+export async function matchedRuleHold(
+  userId: string,
+  dek: Buffer,
+  inboxId: string,
+): Promise<MatchedRuleHold | null> {
+  const matched = await loadMatchedRule(userId, dek, inboxId);
+  if (!matched) return null;
+  const { inbox, rule } = matched;
+  const canRecord = rule.transferDestAccountId != null || rule.categoryId != null;
+  const base = {
+    ruleId: rule.id,
+    ruleName: rule.name,
+    mode: rule.mode,
+    accountId: rule.accountId,
+    canRecord,
+  };
+  if (!inbox.stagedImportId) return { ...base, duplicate: null };
+
+  const staged = await db
+    .select({
+      date: schema.stagedTransactions.date,
+      amount: schema.stagedTransactions.amount,
+      payee: schema.stagedTransactions.payee,
+      encryptionTier: schema.stagedTransactions.encryptionTier,
+    })
+    .from(schema.stagedTransactions)
+    .where(eq(schema.stagedTransactions.stagedImportId, inbox.stagedImportId))
+    .limit(1);
+  const cand = staged[0];
+  if (!cand) return { ...base, duplicate: null };
+
+  // The same mapping the record path applies before its duplicate check.
+  const eff = applyEmailTransform(
+    { date: cand.date, amount: cand.amount, payee: decodeStaged(cand.encryptionTier, dek, cand.payee) ?? "" },
+    { flipSign: rule.flipSign, dateSource: rule.dateSource, payeeOverride: rule.payeeOverride },
+    inbox.receivedAt ? inbox.receivedAt.toISOString().slice(0, 10) : null,
+  );
+  const dupId = await findExistingLedgerDuplicate(userId, rule.accountId, eff.date, eff.amount);
+  if (dupId == null) return { ...base, duplicate: null };
+
+  const tx = await db
+    .select({
+      id: schema.transactions.id,
+      date: schema.transactions.date,
+      amount: schema.transactions.amount,
+      payee: schema.transactions.payee,
+    })
+    .from(schema.transactions)
+    .where(and(eq(schema.transactions.id, dupId), eq(schema.transactions.userId, userId)))
+    .limit(1);
+  const t = tx[0];
+  return {
+    ...base,
+    duplicate: t
+      ? {
+          transactionId: t.id,
+          date: t.date,
+          amount: t.amount,
+          payee: tryDecryptField(dek, t.payee, "transactions.payee"),
+        }
+      : null,
+  };
 }
 
 /** Mark an inbox row discarded (user dismissed it) + reject its staged copy. */
@@ -591,7 +768,7 @@ async function checkGuards(
   // (createTransferPair resolves the canonical Transfer category itself).
   categoryId: number | null,
   amount: number,
-): Promise<{ ok: boolean; reason?: string; accountCurrency?: string }> {
+): Promise<{ ok: boolean; reason?: string; accountCurrency?: string; warning?: string }> {
   // Investment-account guard — the body surface doesn't collect a holding.
   const acct = await db
     .select({
@@ -613,9 +790,11 @@ async function checkGuards(
       .limit(1);
     if (!cat[0]) return { ok: false, reason: "category_not_found" };
 
-    // Sign-vs-category — same enforcement as /approve.
+    // Sign-vs-category is ADVISORY (2026-10-15, owner request): a refund in
+    // an expense category or a reversal in an income one is real money, so it
+    // is recorded and the caller shows the warning. Never refuse on it.
     const violation = await validateSignVsCategoryById(userId, dek, categoryId, amount);
-    if (violation) return { ok: false, reason: "sign_category_mismatch" };
+    return { ok: true, accountCurrency: acct[0].currency ?? undefined, warning: violation?.message };
   }
 
   return { ok: true, accountCurrency: acct[0].currency ?? undefined };
@@ -793,6 +972,25 @@ function decodeInbox(tier: string | null, dek: Buffer, value: string | null): st
   } catch {
     return null;
   }
+}
+
+/** Re-read a waiting email's body and, when its staged payee is only the
+ *  subject-line fallback, store the merchant the parser now finds (see
+ *  `refreshedPayee`). Returns the payee to use from here on. */
+async function refreshSubjectPayee(
+  dek: Buffer,
+  cand: { id: string; encryptionTier: string | null },
+  stored: string | null,
+  input: ParseEmailBodyInput,
+): Promise<string | null> {
+  const next = refreshedPayee(stored, input.subject ?? null, parseEmailBody(input).candidate?.payee);
+  if (next == null) return stored;
+  const tier: EncryptionTier = cand.encryptionTier === "user" ? "user" : "service";
+  await db
+    .update(schema.stagedTransactions)
+    .set({ payee: encryptStagingMeta(next, tier, dek) })
+    .where(eq(schema.stagedTransactions.id, cand.id));
+  return next;
 }
 
 function decodeStaged(tier: string | null, dek: Buffer, value: string | null): string | null {

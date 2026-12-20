@@ -4,6 +4,7 @@ import { Suspense, useEffect, useMemo, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { mutate as globalMutate } from "swr";
 import Link from "next/link";
+import { useTranslations } from "next-intl";
 import { Card, CardContent } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
@@ -40,6 +41,9 @@ import { Label } from "@/components/ui/label";
 import { Combobox, type ComboboxItemShape } from "@/components/ui/combobox";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { ErrorState } from "@/components/error-state";
+import { AccountPendingChargesCard } from "@/components/pending-charges";
+import { AccountAvatar, useAccountLogos } from "@/components/accounts/account-logo";
+import { CreditUsageBar } from "@/components/accounts/credit-usage";
 import { useActiveCurrencies } from "@/lib/hooks/useActiveCurrencies";
 import { ModePicker } from "@/components/inbox/mode-picker";
 import { ImportPrefsPicker } from "@/components/inbox/import-prefs-picker";
@@ -63,6 +67,9 @@ type Account = {
   note?: string | null;
   archived?: boolean;
   isInvestment?: boolean;
+  creditLimit?: number | null;
+  /** GH #510: day of the month the payment is due. */
+  paymentDueDay?: number | null;
   mode?: Mode;
   /** Statement-upload field-mapping prefs (2026-06-04). */
   csvMappingMode?: "confirm" | "auto";
@@ -91,23 +98,27 @@ type EditTab = "details" | "reconciliation" | "import" | "sleeves";
 
 /** All 8 portfolio ops for the investment-account quick-actions menu. The op
  *  keys match the `/portfolio/new?op=<key>` route (hyphenated, NOT underscore). */
-const INVESTMENT_OPS: { op: string; label: string }[] = [
-  { op: "buy", label: "Buy" },
-  { op: "sell", label: "Sell" },
-  { op: "swap", label: "Swap" },
-  { op: "transfer", label: "In-kind transfer" },
-  { op: "deposit", label: "Deposit" },
-  { op: "withdrawal", label: "Withdrawal" },
-  { op: "income-expense", label: "Income / expense" },
-  { op: "fx-conversion", label: "FX conversion" },
-];
+const INVESTMENT_OPS = [
+  { op: "buy", labelKey: "buy" },
+  { op: "sell", labelKey: "sell" },
+  { op: "swap", labelKey: "swap" },
+  { op: "transfer", labelKey: "transfer" },
+  { op: "deposit", labelKey: "deposit" },
+  { op: "withdrawal", labelKey: "withdrawal" },
+  { op: "income-expense", labelKey: "incomeExpense" },
+  { op: "fx-conversion", labelKey: "fxConversion" },
+] as const;
 
 export default function AccountDetailPage() {
+  const t = useTranslations("accounts.detail");
+  const tl = useTranslations("accounts.list");
+  const tType = useTranslations("accounts.types");
   const { id } = useParams();
   const router = useRouter();
   const [account, setAccount] = useState<Account | null>(null);
   // Loans that track this account, so the account can link straight to them.
   const linkedLoans = useLinkedLoans().get(Number(id)) ?? [];
+  const { versions: logoVersions, reload: reloadLogos } = useAccountLogos();
   const [accounts, setAccounts] = useState<Account[]>([]);
   /** The account lookup finished and produced nothing (missing id, not yours,
    *  or the request failed) — as opposed to "still in flight". */
@@ -220,13 +231,13 @@ export default function AccountDetailPage() {
       });
       if (!res.ok) {
         const data = await res.json();
-        setNewSleeveError(data.error ?? "Failed to create sleeve");
+        setNewSleeveError(data.error ?? t("sleeves.createFailed"));
         return;
       }
       setNewSleeveOpen(false);
       await refreshSleeves();
     } catch {
-      setNewSleeveError("Failed to create sleeve");
+      setNewSleeveError(t("sleeves.createFailed"));
     } finally {
       setNewSleeveSaving(false);
     }
@@ -244,7 +255,7 @@ export default function AccountDetailPage() {
     );
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
-      setDeleteSleeveError(data.error ?? "Failed to delete sleeve");
+      setDeleteSleeveError(data.error ?? t("sleeves.deleteFailed"));
       setDeletingSleeve(false);
       return;
     }
@@ -369,11 +380,11 @@ export default function AccountDetailPage() {
   if (!account && loadFailed) return (
     <div className="space-y-6">
       <Link href="/accounts" className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors">
-        <ArrowLeft className="h-4 w-4" /> Back to Accounts
+        <ArrowLeft className="h-4 w-4" /> {t("back")}
       </Link>
       <ErrorState
-        title="Account not found"
-        message="This account doesn't exist, or it isn't one of yours."
+        title={t("notFoundTitle")}
+        message={t("notFoundMessage")}
       />
     </div>
   );
@@ -425,29 +436,33 @@ export default function AccountDetailPage() {
   return (
     <div className="space-y-6">
       <Link href="/accounts" className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors">
-        <ArrowLeft className="h-4 w-4" /> Back to Accounts
+        <ArrowLeft className="h-4 w-4" /> {t("back")}
       </Link>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <div className={`h-10 w-10 rounded-xl flex items-center justify-center text-sm font-bold ${account.type === "A" ? "bg-emerald-100 text-emerald-700" : "bg-rose-100 text-rose-700"}`}>
-            {(account.name ?? "?").charAt(0)}
-          </div>
+          <AccountAvatar
+            accountId={account.id}
+            name={account.name}
+            logoVersion={logoVersions[account.id]}
+            className="h-10 w-10 rounded-xl text-sm"
+            letterClassName={account.type === "A" ? "bg-emerald-100 text-emerald-700" : "bg-rose-100 text-rose-700"}
+          />
           <div>
-            <h1 className="text-2xl font-bold tracking-tight">{account.name}</h1>
+            <h1 className="text-2xl font-bold tracking-tight"><bdi>{account.name}</bdi></h1>
             <div className="flex gap-2 mt-0.5">
               <Badge variant="outline" className="text-[10px]">{account.currency}</Badge>
               <Badge variant={account.type === "A" ? "default" : "destructive"} className="text-[10px]">
-                {account.type === "A" ? "Asset" : "Liability"}
+                {account.type === "A" ? tType("asset") : tType("liability")}
               </Badge>
               {isInvestment && (
-                <Badge variant="secondary" className="text-[10px]">Investment</Badge>
+                <Badge variant="secondary" className="text-[10px]">{t("investmentBadge")}</Badge>
               )}
               {account.archived === true && (
-                <Badge variant="secondary" className="text-[10px]">Archived</Badge>
+                <Badge variant="secondary" className="text-[10px]">{tl("archived")}</Badge>
               )}
               {linkedLoans.length > 0 && (
-                <Badge variant="secondary" className="text-[10px]">Loan</Badge>
+                <Badge variant="secondary" className="text-[10px]">{tl("loan")}</Badge>
               )}
             </div>
           </div>
@@ -460,29 +475,29 @@ export default function AccountDetailPage() {
         <div className="flex items-center gap-1.5">
           {!isInvestment && (
             <Button size="sm" onClick={openTxDialog}>
-              <Receipt className="h-3.5 w-3.5 mr-1.5" /> New transaction
+              <Receipt className="h-3.5 w-3.5 me-1.5" /> {t("newTransaction")}
             </Button>
           )}
           <DropdownMenu>
             <DropdownMenuTrigger
               render={
                 <Button variant="outline" size="sm">
-                  <TrendingUp className="h-3.5 w-3.5 mr-1.5" /> Investment transaction
-                  <ChevronDown className="h-3.5 w-3.5 ml-1.5" />
+                  <TrendingUp className="h-3.5 w-3.5 me-1.5" /> {t("investmentTransaction")}
+                  <ChevronDown className="h-3.5 w-3.5 ms-1.5" />
                 </Button>
               }
             />
             <DropdownMenuContent align="end" className="min-w-56">
               <DropdownMenuGroup>
                 <DropdownMenuLabel>
-                  {isInvestment ? "Portfolio operations" : "Brokerage cash move"}
+                  {isInvestment ? t("portfolioOperations") : t("brokerageCashMove")}
                 </DropdownMenuLabel>
                 {(isInvestment ? INVESTMENT_OPS : normalInvestmentOps).map((o) => (
                   <DropdownMenuItem
                     key={o.op}
                     onClick={() => router.push(opHref(o.op))}
                   >
-                    {o.label}
+                    {t(`ops.${o.labelKey}`)}
                   </DropdownMenuItem>
                 ))}
               </DropdownMenuGroup>
@@ -494,14 +509,14 @@ export default function AccountDetailPage() {
               variant="outline"
               size="sm"
               render={<Link href={loanHref(l.id)} />}
-              title={`Open the loan "${l.name}" and its schedule`}
+              title={tl("openLoanTitle", { name: l.name })}
             >
-              <Landmark className="h-3.5 w-3.5 mr-1.5" />
-              {linkedLoans.length === 1 ? "View loan" : l.name}
+              <Landmark className="h-3.5 w-3.5 me-1.5" />
+              {linkedLoans.length === 1 ? t("viewLoan") : <bdi>{l.name}</bdi>}
             </Button>
           ))}
           <Button variant="outline" size="sm" onClick={() => openEdit("details")}>
-            <Pencil className="h-3.5 w-3.5 mr-1.5" /> Edit
+            <Pencil className="h-3.5 w-3.5 me-1.5" /> {t("edit")}
           </Button>
         </div>
       </div>
@@ -512,14 +527,14 @@ export default function AccountDetailPage() {
             <div className="flex items-start justify-between">
               <div>
                 <p className="text-xs font-medium text-muted-foreground">
-                  {holdingsValue && holdingsValue > 0 ? "Market value" : "Balance"}
+                  {holdingsValue && holdingsValue > 0 ? t("marketValue") : t("balance")}
                 </p>
                 <p className={`text-2xl font-bold tracking-tight mt-1 ${displayBalance >= 0 ? "text-emerald-600" : "text-rose-600"}`}>
                   {formatCurrency(displayBalance, account.currency)}
                 </p>
                 {holdingsValue && holdingsValue > 0 && cashFlowBasis !== null ? (
                   <p className="text-xs text-muted-foreground mt-2">
-                    Cash flow:{" "}
+                    {t("cashFlow")}{" "}
                     <span className="font-medium text-foreground">
                       {formatCurrency(cashFlowBasis, account.currency)}
                     </span>
@@ -530,14 +545,23 @@ export default function AccountDetailPage() {
                 <Wallet className="h-5 w-5" />
               </div>
             </div>
+            {balance != null && (
+              <CreditUsageBar
+                variant="card"
+                type={account.type}
+                balance={balance}
+                creditLimit={account.creditLimit}
+                currency={account.currency}
+              />
+            )}
           </CardContent>
         </Card>
         <Card>
           <CardContent className="pt-5">
             <div className="flex items-start justify-between">
               <div>
-                <p className="text-xs font-medium text-muted-foreground">Group</p>
-                <p className="text-lg font-semibold mt-1">{account.group || "None"}</p>
+                <p className="text-xs font-medium text-muted-foreground">{t("group")}</p>
+                <p className="text-lg font-semibold mt-1">{account.group ? <bdi>{account.group}</bdi> : t("noGroup")}</p>
               </div>
               <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-100 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400">
                 <Layers className="h-5 w-5" />
@@ -549,7 +573,7 @@ export default function AccountDetailPage() {
           <CardContent className="pt-5">
             <div className="flex items-start justify-between">
               <div>
-                <p className="text-xs font-medium text-muted-foreground">Transactions</p>
+                <p className="text-xs font-medium text-muted-foreground">{t("transactions")}</p>
                 <p className="text-lg font-semibold mt-1">{total}</p>
               </div>
               <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-100 text-amber-600 dark:bg-amber-950/60 dark:text-amber-400">
@@ -565,7 +589,7 @@ export default function AccountDetailPage() {
           plan/net-worth-over-time.md Part A. */}
       <NetWorthHistoryChart
         accountId={account.id}
-        title="Balance Over Time"
+        title={t("balanceOverTime")}
         accountCurrency={account.currency}
       />
 
@@ -581,6 +605,11 @@ export default function AccountDetailPage() {
           disables URL sync; the other filter options stay available.
           `onDataChange` keeps the header tiles (balance + tx count) in sync
           after a bulk/inline edit. Wrapped in Suspense for its useSearchParams. */}
+      {/* SimpleFIN holds not yet posted (GH #421): shown above the transactions,
+          never counted in them or in the balance. Renders nothing for an
+          account without pending charges. */}
+      <AccountPendingChargesCard accountId={account.id} balance={balance} currency={account.currency} />
+
       <Suspense fallback={<div className="h-40 bg-muted animate-pulse rounded-xl" />}>
         <TransactionsWorkspace
           lockedAccountId={account.id}
@@ -618,24 +647,23 @@ export default function AccountDetailPage() {
       <Dialog open={newSleeveOpen} onOpenChange={setNewSleeveOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Add cash sleeve</DialogTitle>
+            <DialogTitle>{t("sleeves.addTitle")}</DialogTitle>
           </DialogHeader>
           <form onSubmit={handleCreateSleeve} className="space-y-4">
             <p className="text-sm text-muted-foreground">
-              Creates a per-currency cash position inside <b>{account.name}</b>.
-              Only one sleeve per currency is allowed.
+              {t.rich("sleeves.addDescription", { name: account.name, b: (c) => <b><bdi>{c}</bdi></b> })}
             </p>
             <div className="space-y-1.5">
-              <Label>Currency</Label>
+              <Label>{t("sleeves.currency")}</Label>
               <Combobox
                 value={newSleeveCurrency}
                 onValueChange={(v) => setNewSleeveCurrency(v || "")}
                 items={sleeveCurrencyOptions.map(
                   (c): ComboboxItemShape => ({ value: c, label: c }),
                 )}
-                placeholder="Pick a currency"
-                searchPlaceholder="Search…"
-                emptyMessage="No matches"
+                placeholder={t("sleeves.pickCurrency")}
+                searchPlaceholder={t("sleeves.search")}
+                emptyMessage={t("sleeves.noMatches")}
                 className="w-full"
               />
             </div>
@@ -649,14 +677,14 @@ export default function AccountDetailPage() {
                 className="flex-1"
                 onClick={() => setNewSleeveOpen(false)}
               >
-                Cancel
+                {t("sleeves.cancel")}
               </Button>
               <Button
                 type="submit"
                 className="flex-1"
                 disabled={newSleeveSaving || !newSleeveCurrency}
               >
-                {newSleeveSaving ? "Creating…" : "Create sleeve"}
+                {newSleeveSaving ? t("sleeves.creating") : t("sleeves.create")}
               </Button>
             </div>
           </form>
@@ -672,17 +700,16 @@ export default function AccountDetailPage() {
             setDeleteSleeveError("");
           }
         }}
-        title="Delete cash sleeve"
+        title={t("sleeves.deleteTitle")}
         description={
           <>
-            Delete the {sleeveToDelete?.currency} cash sleeve? This is only
-            allowed when no transactions reference it.
+            {t("sleeves.deleteDescription", { currency: sleeveToDelete?.currency ?? "" })}
             {deleteSleeveError && (
               <span className="mt-2 block text-destructive">{deleteSleeveError}</span>
             )}
           </>
         }
-        confirmLabel="Delete sleeve"
+        confirmLabel={t("sleeves.deleteButton")}
         busy={deletingSleeve}
         onConfirm={() => void confirmDeleteSleeve()}
       />
@@ -693,6 +720,8 @@ export default function AccountDetailPage() {
           edit-only extra tabs (they act on this account's id). */}
       <AccountDialog
         mode="edit"
+        logoVersion={logoVersions[account.id]}
+        onLogoChange={() => void reloadLogos()}
         open={editOpen}
         onOpenChange={setEditOpen}
         account={account}
@@ -703,17 +732,17 @@ export default function AccountDetailPage() {
         extraTabs={[
           {
             value: "reconciliation",
-            label: "Reconciliation",
+            label: t("tabs.reconciliation"),
             content: (
               <>
                 <div className="flex items-center gap-2">
                   <Inbox className="h-4 w-4 text-sky-600" />
-                  <h3 className="text-sm font-medium">Reconciliation mode</h3>
+                  <h3 className="text-sm font-medium">{t("tabs.reconciliationMode")}</h3>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  How uploads to this account flow through the pipeline. The{" "}
-                  <code className="px-1 mx-0.5 rounded bg-muted text-[10px]">/inbox</code>{" "}
-                  chip is a per-render lens; this picker is the persisted policy.
+                  {t.rich("tabs.reconciliationHelp", {
+                    code: (c) => <code className="px-1 mx-0.5 rounded bg-muted text-[10px]">{c}</code>,
+                  })}
                 </p>
                 <ModePicker
                   accountId={account.id}
@@ -725,17 +754,15 @@ export default function AccountDetailPage() {
           },
           {
             value: "import",
-            label: "Import",
+            label: t("tabs.import"),
             content: (
               <>
                 <div className="flex items-center gap-2">
                   <FileCog className="h-4 w-4 text-violet-600" />
-                  <h3 className="text-sm font-medium">Import preferences</h3>
+                  <h3 className="text-sm font-medium">{t("tabs.importPreferences")}</h3>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  Whether CSV / OFX / QFX uploads to this account show a
-                  field-mapping preview before staging, and which OFX field
-                  becomes the payee.
+                  {t("tabs.importHelp")}
                 </p>
                 <ImportPrefsPicker
                   accountId={account.id}
@@ -754,39 +781,37 @@ export default function AccountDetailPage() {
           },
           {
             value: "sleeves",
-            label: "Cash sleeves",
+            label: t("tabs.cashSleeves"),
             content: (
               <>
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-2">
                       <Coins className="h-4 w-4 text-emerald-600" />
-                      <h3 className="text-sm font-medium">Cash sleeves</h3>
+                      <h3 className="text-sm font-medium">{t("tabs.cashSleeves")}</h3>
                     </div>
                     <p className="text-xs text-muted-foreground mt-1">
-                      Per-currency cash positions inside this account. Required
-                      before recording buys, sells, or FX conversions in a new
-                      currency.
+                      {t("sleeves.help")}
                     </p>
                   </div>
                   <Button size="sm" variant="outline" onClick={openNewSleeve}>
-                    <Plus className="h-3.5 w-3.5 mr-1.5" /> Add sleeve
+                    <Plus className="h-3.5 w-3.5 me-1.5" /> {t("sleeves.add")}
                   </Button>
                 </div>
                 {sleevesLoading && sleeves.length === 0 ? (
                   <div className="h-12 bg-muted animate-pulse rounded-md" />
                 ) : sleeves.length === 0 ? (
                   <p className="text-sm text-muted-foreground py-4 text-center">
-                    No cash sleeves yet. Add one to start recording trades.
+                    {t("sleeves.empty")}
                   </p>
                 ) : (
                   <Table>
                     <TableHeader>
                       <TableRow>
-                        <TableHead className="text-xs">Currency</TableHead>
-                        <TableHead className="text-xs">Name</TableHead>
-                        <TableHead className="text-xs text-right">Transactions</TableHead>
-                        <TableHead className="text-xs text-right">Actions</TableHead>
+                        <TableHead className="text-xs">{t("sleeves.currency")}</TableHead>
+                        <TableHead className="text-xs">{t("sleeves.name")}</TableHead>
+                        <TableHead className="text-xs text-end">{t("transactions")}</TableHead>
+                        <TableHead className="text-xs text-end">{t("sleeves.actions")}</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -797,19 +822,19 @@ export default function AccountDetailPage() {
                               {s.currency}
                             </Badge>
                           </TableCell>
-                          <TableCell className="text-sm">{s.name ?? `Cash ${s.currency}`}</TableCell>
-                          <TableCell className="text-right text-sm tabular-nums">
+                          <TableCell className="text-sm">{s.name != null ? <bdi>{s.name}</bdi> : t("sleeves.defaultName", { currency: s.currency })}</TableCell>
+                          <TableCell className="text-end text-sm tabular-nums">
                             {s.txCount ?? 0}
                           </TableCell>
-                          <TableCell className="text-right">
+                          <TableCell className="text-end">
                             <Button
                               size="sm"
                               variant="ghost"
                               disabled={(s.txCount ?? 0) > 0}
                               title={
                                 (s.txCount ?? 0) > 0
-                                  ? "Sleeve has transactions — delete or reassign them first"
-                                  : "Delete sleeve"
+                                  ? t("sleeves.hasTransactions")
+                                  : t("sleeves.deleteButton")
                               }
                               onClick={() => {
                                 setDeleteSleeveError("");

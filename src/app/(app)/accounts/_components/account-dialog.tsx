@@ -2,18 +2,32 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
+import { useLocale, useTranslations } from "next-intl";
+import { localizedServerText } from "@/lib/i18n/server-message";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { AccountLogoEditor } from "@/components/accounts/account-logo";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import {
+  emergencyFundAutomatic,
+  emergencyFundChoice,
+  emergencyFundSettingFor,
+  type EmergencyFundChoice,
+} from "@/lib/accounts/emergency-fund";
+
 import { Combobox, type ComboboxItemShape } from "@/components/ui/combobox";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { useActiveCurrencies } from "@/lib/hooks/useActiveCurrencies";
 import { useDropdownOrder } from "@/components/dropdown-order-provider";
 import { ACCOUNT_GROUP_DEFAULTS } from "@/lib/accounts/groups";
 import { todayISO } from "@/lib/utils/date";
+import { amountInputValue } from "@/lib/currency";
+import { parseCreditLimit } from "@/lib/accounts/credit-limit";
+import { parsePaymentDueDay } from "@/lib/accounts/payment-due";
+import { parseSaveError } from "@/lib/save-error";
 import {
   loadOpeningBalance,
   saveOpeningBalance,
@@ -21,13 +35,16 @@ import {
 } from "@/lib/accounts/opening-balance-client";
 import { GroupField } from "./group-field";
 
+const EMERGENCY_FUND_KEYS = {
+  auto: "automatic",
+  include: "include",
+  exclude: "exclude",
+} as const satisfies Record<EmergencyFundChoice, string>;
+
 const ACCOUNT_TYPES = [
-  { value: "A", label: "Asset" },
-  { value: "L", label: "Liability" },
-];
-const ACCOUNT_TYPE_LABELS: Record<string, string> = Object.fromEntries(
-  ACCOUNT_TYPES.map((t) => [t.value, t.label]),
-);
+  { value: "A", labelKey: "asset" },
+  { value: "L", labelKey: "liability" },
+] as const;
 
 export type AccountDialogAccount = {
   id: number;
@@ -39,6 +56,12 @@ export type AccountDialogAccount = {
   alias?: string | null;
   isInvestment?: boolean;
   archived?: boolean;
+  /** GH #477: counts toward the emergency fund; null/absent = automatic. */
+  emergencyFund?: boolean | null;
+  /** GH #493: credit limit in the account's currency (liability accounts). */
+  creditLimit?: number | null;
+  /** GH #510: day of the month the payment is due (liability accounts). */
+  paymentDueDay?: number | null;
 };
 
 /** An extra (edit-only) tab — Reconciliation / Import / Cash sleeves. Rendered
@@ -53,6 +76,9 @@ type FormState = {
   currency: string;
   note: string;
   isInvestment: boolean;
+  emergencyFund: EmergencyFundChoice;
+  creditLimit: string;
+  paymentDueDay: string;
   obAmount: string;
   obDate: string;
 };
@@ -66,6 +92,9 @@ function blankForm(defaultCurrency: string): FormState {
     currency: defaultCurrency,
     note: "",
     isInvestment: false,
+    emergencyFund: "auto",
+    creditLimit: "",
+    paymentDueDay: "",
     obAmount: "",
     obDate: todayISO(),
   };
@@ -80,6 +109,9 @@ function formFromAccount(a: AccountDialogAccount): FormState {
     currency: a.currency,
     note: a.note ?? "",
     isInvestment: a.isInvestment === true,
+    emergencyFund: emergencyFundChoice(a.emergencyFund),
+    creditLimit: a.creditLimit != null ? amountInputValue(a.creditLimit, a.currency) : "",
+    paymentDueDay: a.paymentDueDay != null ? String(a.paymentDueDay) : "",
     obAmount: "",
     obDate: todayISO(),
   };
@@ -104,6 +136,9 @@ export interface AccountDialogProps {
   onCreated?: (account: AccountDialogAccount) => void;
   onSaved?: (account: AccountDialogAccount) => void;
   onRemoved?: (result: { archived: boolean }) => void;
+  /** edit only (GH #420): the account's logo version, and a callback after it changes. */
+  logoVersion?: number;
+  onLogoChange?: () => void;
 }
 
 /**
@@ -127,7 +162,19 @@ export function AccountDialog({
   onCreated,
   onSaved,
   onRemoved,
+  logoVersion,
+  onLogoChange,
 }: AccountDialogProps) {
+  const t = useTranslations("accounts.dialog");
+  const tType = useTranslations("accounts.types");
+  const tsm = useTranslations("serverMessages");
+  const english = useLocale() === "en";
+  const accountTypeLabels: Record<string, string> = Object.fromEntries(
+    ACCOUNT_TYPES.map((x) => [x.value, tType(x.labelKey)]),
+  );
+  const emergencyFundLabels = Object.fromEntries(
+    (Object.keys(EMERGENCY_FUND_KEYS) as EmergencyFundChoice[]).map((k) => [k, t(`emergencyFund.${EMERGENCY_FUND_KEYS[k]}`)]),
+  ) as Record<EmergencyFundChoice, string>;
   const [form, setForm] = useState<FormState>(() => blankForm(defaultCurrency));
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
@@ -165,7 +212,7 @@ export function AccountDialog({
           setObOriginal(ob);
           setForm((f) => ({
             ...f,
-            obAmount: ob ? String(ob.amount) : "",
+            obAmount: ob ? amountInputValue(ob.amount, account.currency) : "",
             obDate: ob ? ob.date : todayISO(),
           }));
         });
@@ -177,18 +224,23 @@ export function AccountDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  function setType(t: string) {
+  function setType(nextType: string) {
     // Mirror the legacy create behavior: changing type seeds the default group.
-    const defaultGroup = ACCOUNT_GROUP_DEFAULTS[t as "A" | "L"]?.[0] ?? "";
-    setForm((f) => ({ ...f, type: t, group: defaultGroup }));
+    const defaultGroup = ACCOUNT_GROUP_DEFAULTS[nextType as "A" | "L"]?.[0] ?? "";
+    setForm((f) => ({ ...f, type: nextType, group: defaultGroup }));
   }
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
     const errs: Record<string, string> = {};
-    if (!form.name.trim()) errs.name = "Name is required";
-    if (!isEdit && !form.type) errs.type = "Type is required";
-    if (!isEdit && !form.group.trim()) errs.group = "Group is required";
+    if (!form.name.trim()) errs.name = t("errors.nameRequired");
+    if (!isEdit && !form.type) errs.type = t("errors.typeRequired");
+    if (!isEdit && !form.group.trim()) errs.group = t("errors.groupRequired");
+    const creditLimit = parseCreditLimit(form.creditLimit);
+    // The parser's one error is shown in the user's language (same English text).
+    if (form.type === "L" && "error" in creditLimit) errs.creditLimit = t("errors.creditLimitInvalid");
+    const paymentDueDay = parsePaymentDueDay(form.paymentDueDay);
+    if (form.type === "L" && "error" in paymentDueDay) errs.paymentDueDay = t("errors.paymentDueDayInvalid");
     setErrors(errs);
     if (Object.keys(errs).length > 0) return;
 
@@ -203,6 +255,10 @@ export function AccountDialog({
         note: form.note.trim(),
         alias: form.alias.trim() || (isEdit ? null : undefined),
         isInvestment: form.isInvestment,
+        // An account turned into an asset drops its limit.
+        creditLimit: form.type === "L" && "value" in creditLimit ? creditLimit.value : null,
+        // GH #510 — same rule: liabilities only.
+        paymentDueDay: form.type === "L" && "value" in paymentDueDay ? paymentDueDay.value : null,
       };
 
       let accountId: number;
@@ -213,11 +269,17 @@ export function AccountDialog({
         const res = await fetch("/api/accounts", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id: account.id, ...payload }),
+          body: JSON.stringify({
+          id: account.id,
+          ...payload,
+          // GH #477: only asset accounts can count toward the emergency fund.
+          ...(form.type === "A" ? { emergencyFund: emergencyFundSettingFor(form.emergencyFund) } : {}),
+        }),
         });
         if (!res.ok) {
-          const d = await res.json().catch(() => ({}));
-          setSaveError(d.error ?? "Failed to update account");
+          // 409 (duplicate name) / 423 (locked) / 500: show the server's message
+          // and keep the dialog open with the input intact.
+          setSaveError(await parseSaveError(res, t("errors.updateFailed")));
           return;
         }
         saved = await res.json();
@@ -233,8 +295,7 @@ export function AccountDialog({
           body: JSON.stringify(payload),
         });
         if (!res.ok) {
-          const d = await res.json().catch(() => ({}));
-          setSaveError(d.error ?? "Failed to create account");
+          setSaveError(await parseSaveError(res, t("errors.createFailed")));
           return;
         }
         saved = await res.json();
@@ -250,10 +311,14 @@ export function AccountDialog({
         obOriginal,
       );
       if (!obRes.ok) {
+        const obError = localizedServerText(
+          tsm,
+          english,
+          obRes.error,
+          obRes.code && `openingBalance.${obRes.code}`,
+        );
         setSaveError(
-          isEdit
-            ? obRes.error
-            : `Account created, but the opening balance failed: ${obRes.error}`,
+          isEdit ? obError : t("errors.createdButOpeningBalanceFailed", { error: obError }),
         );
         // Edit: the account update committed; surface to the parent so the page
         // refreshes, but keep the dialog open with the error.
@@ -265,7 +330,7 @@ export function AccountDialog({
       else onCreated?.(saved);
       onOpenChange(false);
     } catch {
-      setSaveError(isEdit ? "Failed to update account" : "Failed to create account");
+      setSaveError(isEdit ? t("errors.updateFailed") : t("errors.createFailed"));
     } finally {
       setSaving(false);
     }
@@ -293,7 +358,7 @@ export function AccountDialog({
         });
         if (!arch.ok) {
           const d = await arch.json().catch(() => ({}));
-          setSaveError(d.error ?? "Failed to archive account");
+          setSaveError(d.error ?? t("errors.archiveFailed"));
           return;
         }
         setRemoveOpen(false);
@@ -302,9 +367,9 @@ export function AccountDialog({
         return;
       }
       const d = await del.json().catch(() => ({}));
-      setSaveError(d.error ?? "Failed to remove account");
+      setSaveError(d.error ?? t("errors.removeFailed"));
     } catch {
-      setSaveError("Failed to remove account");
+      setSaveError(t("errors.removeFailed"));
     } finally {
       setRemoving(false);
     }
@@ -321,15 +386,14 @@ export function AccountDialog({
         body: JSON.stringify({ id: account.id, archived: false }),
       });
       if (!res.ok) {
-        const d = await res.json().catch(() => ({}));
-        setSaveError(d.error ?? "Failed to unarchive account");
+        setSaveError(await parseSaveError(res, t("errors.unarchiveFailed")));
         return;
       }
       const saved = await res.json();
       onSaved?.(saved);
       onOpenChange(false);
     } catch {
-      setSaveError("Failed to unarchive account");
+      setSaveError(t("errors.unarchiveFailed"));
     } finally {
       setRemoving(false);
     }
@@ -340,44 +404,53 @@ export function AccountDialog({
   // ── Details form (identical in create + edit) ───────────────────────────
   const detailsForm = (
     <form onSubmit={handleSave} className="space-y-4">
+      {/* GH #420 — the logo saves on its own (Get logo / Upload / Remove), not with Save. */}
+      {isEdit && account && (
+        <AccountLogoEditor
+          accountId={account.id}
+          name={account.name}
+          logoVersion={logoVersion}
+          onChange={() => onLogoChange?.()}
+        />
+      )}
       <div className="space-y-1.5">
-        <Label>Account Name</Label>
+        <Label>{t("nameLabel")}</Label>
         <Input
           value={form.name}
           onChange={(e) => setForm({ ...form, name: e.target.value })}
-          placeholder="e.g. TD Chequing"
+          placeholder={t("namePlaceholder")}
           autoFocus
         />
         {errors.name && <p className="text-xs text-destructive">{errors.name}</p>}
       </div>
 
       <div className="space-y-1.5">
-        <Label>Alias <span className="text-muted-foreground text-xs">(optional)</span></Label>
+        <Label>{t("aliasLabel")} <span className="text-muted-foreground text-xs">{t("optional")}</span></Label>
         <Input
           value={form.alias}
           onChange={(e) => setForm({ ...form, alias: e.target.value })}
-          placeholder="e.g. 1234 or Visa4242"
+          placeholder={t("aliasPlaceholder")}
           maxLength={64}
         />
         <p className="text-xs text-muted-foreground">
-          Short nickname used when matching transactions — e.g. last 4 digits of a card, or a receipt label.
+          {t("aliasHelp")}
         </p>
         {aliasMsg && <p className="text-xs text-amber-600">{aliasMsg}</p>}
       </div>
 
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-1.5">
-          <Label>Type</Label>
-          <Select items={ACCOUNT_TYPE_LABELS} value={form.type} onValueChange={(v) => setType(v ?? "A")}>
+          <Label>{t("typeLabel")}</Label>
+          <Select items={accountTypeLabels} value={form.type} onValueChange={(v) => setType(v ?? "A")}>
             <SelectTrigger><SelectValue /></SelectTrigger>
             <SelectContent>
-              {ACCOUNT_TYPES.map((t) => <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>)}
+              {ACCOUNT_TYPES.map((x) => <SelectItem key={x.value} value={x.value}>{accountTypeLabels[x.value]}</SelectItem>)}
             </SelectContent>
           </Select>
           {errors.type && <p className="text-xs text-destructive">{errors.type}</p>}
         </div>
         <div className="space-y-1.5">
-          <Label htmlFor="account-dialog-group">Group</Label>
+          <Label htmlFor="account-dialog-group">{t("groupLabel")}</Label>
           <GroupField
             inputId="account-dialog-group"
             type={form.type}
@@ -390,7 +463,7 @@ export function AccountDialog({
       </div>
 
       <div className="space-y-1.5">
-        <Label>Currency</Label>
+        <Label>{t("currencyLabel")}</Label>
         <Combobox
           value={form.currency}
           onValueChange={(v) => setForm({ ...form, currency: v || defaultCurrency })}
@@ -400,31 +473,82 @@ export function AccountDialog({
             (a, z) => a.label.localeCompare(z.label),
           )}
           placeholder={defaultCurrency}
-          searchPlaceholder="Search…"
-          emptyMessage="No matches"
+          searchPlaceholder={t("searchPlaceholder")}
+          emptyMessage={t("noMatches")}
           className="w-full"
         />
       </div>
 
       <div className="space-y-1.5">
-        <Label>Note <span className="text-muted-foreground text-xs">(optional)</span></Label>
-        <Input value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} placeholder="e.g. Joint account" />
+        <Label>{t("noteLabel")} <span className="text-muted-foreground text-xs">{t("optional")}</span></Label>
+        <Input value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} placeholder={t("notePlaceholder")} />
       </div>
+
+      {/* GH #493: typed in by hand; gives available credit and % used. */}
+      {form.type === "L" && (
+        <div className="space-y-1.5">
+          <Label htmlFor="account-dialog-credit-limit">
+            {t("creditLimitLabel", { currency: form.currency })} <span className="text-muted-foreground text-xs">{t("optional")}</span>
+          </Label>
+          <Input
+            id="account-dialog-credit-limit"
+            type="number"
+            step="any"
+            min="0"
+            value={form.creditLimit}
+            onChange={(e) => setForm({ ...form, creditLimit: e.target.value })}
+            onBlur={() => setForm((f) => ({ ...f, creditLimit: amountInputValue(f.creditLimit, f.currency) }))}
+            placeholder={t("creditLimitPlaceholder")}
+          />
+          {errors.creditLimit ? (
+            <p className="text-xs text-destructive">{errors.creditLimit}</p>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              {t("creditLimitHelp")}
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* GH #510: shown on the Accounts list as the next due date. */}
+      {form.type === "L" && (
+        <div className="space-y-1.5">
+          <Label htmlFor="account-dialog-payment-due-day">
+            {t("paymentDueDayLabel")} <span className="text-muted-foreground text-xs">{t("optional")}</span>
+          </Label>
+          <Input
+            id="account-dialog-payment-due-day"
+            type="number"
+            inputMode="numeric"
+            step="1"
+            min="1"
+            max="31"
+            value={form.paymentDueDay}
+            onChange={(e) => setForm({ ...form, paymentDueDay: e.target.value })}
+            placeholder={t("paymentDueDayPlaceholder")}
+          />
+          {errors.paymentDueDay ? (
+            <p className="text-xs text-destructive">{errors.paymentDueDay}</p>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              {t("paymentDueDayHelp")}
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Opening balance (FINLYNQ-206) — cash accounts only. Backed by ONE
           kind='opening_balance' transaction; clearing zeroes it (never
           deletes). Hidden when "Investment account" is checked. */}
       {!form.isInvestment && (
         <div className="space-y-2 rounded-lg border border-border/60 p-3">
-          <Label>Opening balance <span className="text-muted-foreground text-xs">(optional)</span></Label>
+          <Label>{t("openingBalanceLabel")} <span className="text-muted-foreground text-xs">{t("optional")}</span></Label>
           <p className="text-xs text-muted-foreground">
-            A single starting-balance entry for this account. Set the date to when the account opened so
-            Balance Over Time and Net Worth history start from the right point. Clearing the amount zeroes
-            the entry — it is not deleted.
+            {t("openingBalanceHelp")}
           </p>
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1.5">
-              <Label htmlFor="account-dialog-ob-amount">Amount</Label>
+              <Label htmlFor="account-dialog-ob-amount">{t("amountLabel")}</Label>
               <Input
                 id="account-dialog-ob-amount"
                 type="number"
@@ -435,7 +559,7 @@ export function AccountDialog({
               />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="account-dialog-ob-date">Date</Label>
+              <Label htmlFor="account-dialog-ob-date">{t("dateLabel")}</Label>
               <Input
                 id="account-dialog-ob-date"
                 type="date"
@@ -456,23 +580,44 @@ export function AccountDialog({
             onChange={(e) => setForm({ ...form, isInvestment: e.target.checked })}
             className="h-4 w-4 rounded border-input"
           />
-          <Label htmlFor="account-dialog-isInvestment" className="cursor-pointer">Investment account</Label>
+          <Label htmlFor="account-dialog-isInvestment" className="cursor-pointer">{t("investmentLabel")}</Label>
         </div>
         <p className="text-xs text-muted-foreground">
-          When enabled, every transaction in this account must reference a portfolio holding (a security or
-          the auto-created &quot;Cash&quot; sleeve). Turning this on now will reassign any unattributed
-          transactions to this account&apos;s Cash holding.
+          {t("investmentHelp")}
         </p>
       </div>
+
+      {isEdit && form.type === "A" && (
+        <div className="space-y-1.5">
+          <Label>{t("emergencyFundLabel")}</Label>
+          <Select
+            items={emergencyFundLabels}
+            value={form.emergencyFund}
+            onValueChange={(v) => setForm({ ...form, emergencyFund: (v as EmergencyFundChoice) || "auto" })}
+          >
+            <SelectTrigger><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {(Object.keys(EMERGENCY_FUND_KEYS) as EmergencyFundChoice[]).map((k) => (
+                <SelectItem key={k} value={k}>{emergencyFundLabels[k]}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <p className="text-xs text-muted-foreground">
+            {t("emergencyFundHelp")}
+            {form.emergencyFund === "auto" &&
+              ` ${emergencyFundAutomatic({ type: form.type, group: form.group, isInvestment: form.isInvestment }) ? t("emergencyFundNowCounted") : t("emergencyFundNowNotCounted")}`}
+          </p>
+        </div>
+      )}
 
       {saveError && <p className="text-sm text-destructive">{saveError}</p>}
 
       <div className="flex gap-2 pt-1">
         <Button type="button" variant="outline" className="flex-1" onClick={() => onOpenChange(false)}>
-          Cancel
+          {t("cancel")}
         </Button>
         <Button type="submit" className="flex-1" disabled={saving || removing}>
-          {saving ? (isEdit ? "Saving…" : "Creating…") : isEdit ? "Save Changes" : "Create Account"}
+          {saving ? (isEdit ? t("saving") : t("creating")) : isEdit ? t("saveChanges") : t("createAccount")}
         </Button>
       </div>
 
@@ -480,24 +625,23 @@ export function AccountDialog({
           for an archived account. */}
       {isEdit && account && (
         <div className="mt-2 pt-4 border-t space-y-2">
-          <p className="text-xs uppercase tracking-wider text-muted-foreground">Account actions</p>
+          <p className="text-xs uppercase tracking-wider text-muted-foreground">{t("actionsHeading")}</p>
           {archived ? (
             <div className="flex gap-2">
               <Button type="button" variant="outline" className="flex-1" disabled={removing} onClick={handleUnarchive}>
-                Unarchive
+                {t("unarchive")}
               </Button>
               <Button type="button" variant="destructive" className="flex-1" disabled={removing} onClick={() => setRemoveOpen(true)}>
-                Delete
+                {t("delete")}
               </Button>
             </div>
           ) : (
             <Button type="button" variant="destructive" className="w-full" disabled={removing} onClick={() => setRemoveOpen(true)}>
-              Archive or delete account
+              {t("archiveOrDelete")}
             </Button>
           )}
           <p className="text-xs text-muted-foreground">
-            If the account still has transactions or linked records it is archived (hidden from lists and
-            pickers, history kept). If it is empty it is permanently deleted.
+            {t("archiveOrDeleteHelp")}
           </p>
         </div>
       )}
@@ -509,20 +653,22 @@ export function AccountDialog({
       <Dialog open={open} onOpenChange={onOpenChange}>
         <DialogContent className={showTabs ? "sm:max-w-xl" : undefined}>
           <DialogHeader>
-            <DialogTitle>{isEdit ? "Edit Account" : "Create Account"}</DialogTitle>
+            <DialogTitle>{isEdit ? t("editTitle") : t("createAccount")}</DialogTitle>
             {/* Bank feeds live in Settings, so people looking for "connect my
                 bank" here couldn't find them (in-app feedback 2026-09-15). */}
             {!isEdit && (
               <DialogDescription>
-                Want transactions to arrive automatically?{" "}
-                <Link
-                  href="/settings/bank-feeds"
-                  className="text-primary underline-offset-4 hover:underline"
-                  onClick={() => onOpenChange(false)}
-                >
-                  Connect your bank
-                </Link>{" "}
-                instead.
+                {t.rich("connectBank", {
+                  link: (c) => (
+                    <Link
+                      href="/settings/bank-feeds"
+                      className="text-primary underline-offset-4 hover:underline"
+                      onClick={() => onOpenChange(false)}
+                    >
+                      {c}
+                    </Link>
+                  ),
+                })}
               </DialogDescription>
             )}
           </DialogHeader>
@@ -530,17 +676,17 @@ export function AccountDialog({
           {showTabs ? (
             <Tabs value={tab} onValueChange={(v) => setTab(v ?? "details")}>
               <TabsList className="w-full">
-                <TabsTrigger value="details">Details</TabsTrigger>
-                {extraTabs!.map((t) => (
-                  <TabsTrigger key={t.value} value={t.value}>{t.label}</TabsTrigger>
+                <TabsTrigger value="details">{t("detailsTab")}</TabsTrigger>
+                {extraTabs!.map((x) => (
+                  <TabsTrigger key={x.value} value={x.value}>{x.label}</TabsTrigger>
                 ))}
               </TabsList>
               <TabsContent value="details" className="pt-4">
                 {detailsForm}
               </TabsContent>
-              {extraTabs!.map((t) => (
-                <TabsContent key={t.value} value={t.value} className="pt-4 space-y-3">
-                  {t.content}
+              {extraTabs!.map((x) => (
+                <TabsContent key={x.value} value={x.value} className="pt-4 space-y-3">
+                  {x.content}
                 </TabsContent>
               ))}
             </Tabs>
@@ -554,15 +700,13 @@ export function AccountDialog({
       <ConfirmDialog
         open={removeOpen}
         onOpenChange={(o) => { if (!o) setRemoveOpen(false); }}
-        title="Remove account"
-        description={
-          <>
-            Remove <b>{account?.name}</b>? If it still has any transactions or linked records it will be
-            <b> archived</b> (hidden from lists and pickers, but its history is kept). If it is completely
-            empty it will be <b>permanently deleted</b> — this cannot be undone.
-          </>
-        }
-        confirmLabel="Continue"
+        title={t("removeTitle")}
+        description={t.rich("removeDescription", {
+          name: account?.name ?? "",
+          b: (c) => <b>{c}</b>,
+          n: (c) => <b><bdi>{c}</bdi></b>,
+        })}
+        confirmLabel={t("continue")}
         busy={removing}
         onConfirm={handleArchiveOrDelete}
       />

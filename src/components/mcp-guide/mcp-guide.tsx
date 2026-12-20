@@ -9,6 +9,7 @@ type ClientTab =
   | "claude-web"
   | "claude-desktop"
   | "chatgpt"
+  | "gemini"
   | "cursor"
   | "cline"
   | "windsurf"
@@ -237,7 +238,7 @@ function CopyButton({ text }: { text: string }) {
         setCopied(true);
         setTimeout(() => setCopied(false), 2000);
       }}
-      className="absolute right-2 top-2 p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-white/10 transition-colors"
+      className="absolute end-2 top-2 p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-white/10 transition-colors"
       title="Copy to clipboard"
     >
       {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
@@ -277,6 +278,23 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
   );
 
   const cursorConfig = httpConfig;
+
+  // Gemini CLI reads Streamable HTTP servers from `httpUrl` (its `url` key means
+  // SSE), so it can't share httpConfig. OAuth is the default there: the CLI
+  // discovers it and registers itself, then `/mcp auth finlynq` signs in.
+  const geminiCliCommand = `gemini mcp add --transport http --scope user finlynq ${mcpUrl}`;
+  const geminiConfig = JSON.stringify(
+    {
+      mcpServers: {
+        finlynq: {
+          httpUrl: mcpUrl,
+          headers: { Authorization: "Bearer YOUR_API_KEY" },
+        },
+      },
+    },
+    null,
+    2
+  );
   const windsurfConfig = httpConfig;
 
   // Claude Desktop has no native remote-MCP support, so it shells out to
@@ -316,6 +334,7 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
     { id: "claude-web", label: "Claude Web / Mobile", icon: "🌐" },
     { id: "claude-desktop", label: "Claude Desktop", icon: "🖥️" },
     { id: "chatgpt", label: "ChatGPT", icon: "💬" },
+    { id: "gemini", label: "Gemini", icon: "✨" },
     { id: "cursor", label: "Cursor", icon: "⚡" },
     { id: "cline", label: "Cline (VS Code)", icon: "🔌" },
     { id: "windsurf", label: "Windsurf", icon: "🌊" },
@@ -334,7 +353,7 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
             </div>
             <div>
               <h1 className="text-2xl font-bold tracking-tight text-foreground">Connect Your AI</h1>
-              <p className="text-sm text-muted-foreground">Ask Claude, ChatGPT, Cursor, Windsurf, or any MCP client about your finances.</p>
+              <p className="text-sm text-muted-foreground">Ask Claude, ChatGPT, Gemini, Cursor, Windsurf, or any MCP client about your finances.</p>
             </div>
           </div>
 
@@ -425,8 +444,8 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
                         icon in the chat input
                       </p>
                       <p className="text-muted-foreground">
-                        Or go to <strong>Settings → Integrations</strong> and click{" "}
-                        <strong>Add custom integration</strong>.
+                        Or go to <strong>Settings → Connectors</strong> and click{" "}
+                        <strong>Add custom connector</strong>.
                       </p>
                     </div>
                   </li>
@@ -489,7 +508,7 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
                           <button
                             key={prompt}
                             onClick={() => navigator.clipboard.writeText(prompt)}
-                            className="flex w-full items-center gap-2 rounded-lg border border-border/50 bg-card px-3 py-2 text-left text-xs text-muted-foreground hover:border-primary/30 hover:text-foreground transition-colors"
+                            className="flex w-full items-center gap-2 rounded-lg border border-border/50 bg-card px-3 py-2 text-start text-xs text-muted-foreground hover:border-primary/30 hover:text-foreground transition-colors"
                             title="Click to copy"
                           >
                             <Copy className="h-3 w-3 shrink-0 opacity-40" />
@@ -550,7 +569,7 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
                     <div className="flex-1 min-w-0">
                       <p className="font-medium mb-2">Add the Finlynq server</p>
                       <div className="relative">
-                        <pre className="text-xs bg-muted rounded-lg p-4 overflow-x-auto text-muted-foreground leading-relaxed pr-10">
+                        <pre className="text-xs bg-muted rounded-lg p-4 overflow-x-auto text-muted-foreground leading-relaxed pe-10">
                           {desktopConfig}
                         </pre>
                         <CopyButton text={desktopConfig} />
@@ -711,6 +730,135 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
               </div>
             )}
 
+            {activeTab === "gemini" && (
+              <div className="space-y-6 text-sm text-foreground">
+                <div className="flex items-start gap-3 rounded-xl border border-indigo-500/25 bg-indigo-500/8 p-4">
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-indigo-500/15">
+                    <Globe className="h-4 w-4 text-indigo-400" />
+                  </div>
+                  <div>
+                    <p className="font-semibold text-foreground mb-0.5">Same server, two ways in</p>
+                    <p className="text-xs text-muted-foreground">
+                      The Gemini web app connects to Finlynq as a custom app, and Gemini CLI connects from
+                      your terminal. Both use the same Finlynq server URL and sign in with OAuth.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-4">
+                  <h3 className="font-semibold">Gemini app (web, then also on your phone)</h3>
+                  <p className="text-xs text-muted-foreground">
+                    Google currently offers custom apps only with a personal Google Account (not work or
+                    school), to people 18 or older in the US, in English, with Gemini history turned on.
+                    You add the app on the web; once connected it also works in the Gemini mobile app.
+                  </p>
+                  <ol className="space-y-5">
+                    <li className="flex gap-3">
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary/20 text-[11px] font-bold text-primary mt-0.5">
+                        1
+                      </span>
+                      <div>
+                        <p className="font-medium mb-1">Open Connected Apps</p>
+                        <p className="text-muted-foreground">
+                          On <strong>gemini.google.com</strong>, click <strong>Settings</strong> at the bottom,
+                          then <strong>Connected Apps</strong>. If you don&apos;t see it, click{" "}
+                          <strong>Personal Intelligence</strong>, then <strong>Connected Apps</strong>.
+                        </p>
+                      </div>
+                    </li>
+                    <li className="flex gap-3">
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary/20 text-[11px] font-bold text-primary mt-0.5">
+                        2
+                      </span>
+                      <div className="flex-1 min-w-0">
+                        <p className="font-medium mb-2">
+                          Under <strong>Custom apps</strong>, click <strong>Add a custom app</strong> and paste
+                          the server URL
+                        </p>
+                        <div className="relative flex items-center gap-3 rounded-lg border border-border bg-muted/40 px-3 py-2 pe-10 text-xs">
+                          <code className="flex-1 min-w-0 text-foreground font-mono break-all">{mcpUrl}</code>
+                          <CopyButton text={mcpUrl} />
+                        </div>
+                        <p className="text-xs text-muted-foreground mt-2">
+                          Leave <strong>Advanced features</strong> as it is: Finlynq registers Gemini
+                          automatically, so there is no client ID or secret to enter.
+                        </p>
+                      </div>
+                    </li>
+                    <li className="flex gap-3">
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary/20 text-[11px] font-bold text-primary mt-0.5">
+                        3
+                      </span>
+                      <div>
+                        <p className="font-medium mb-1">Click <strong>Next</strong>, then authorize</p>
+                        <p className="text-muted-foreground">
+                          Gemini opens a Finlynq authorization page. Log in if prompted, then click{" "}
+                          <strong>Allow</strong>.
+                        </p>
+                      </div>
+                    </li>
+                  </ol>
+                </div>
+
+                <div className="space-y-4">
+                  <h3 className="font-semibold">Gemini CLI</h3>
+                  <ol className="space-y-5">
+                    <li className="flex gap-3">
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary/20 text-[11px] font-bold text-primary mt-0.5">
+                        1
+                      </span>
+                      <div className="flex-1 min-w-0">
+                        <p className="font-medium mb-2">Add Finlynq from your terminal</p>
+                        <div className="relative">
+                          <pre className="text-xs bg-muted rounded-lg p-4 overflow-x-auto text-muted-foreground leading-relaxed pe-10">
+                            {geminiCliCommand}
+                          </pre>
+                          <CopyButton text={geminiCliCommand} />
+                        </div>
+                      </div>
+                    </li>
+                    <li className="flex gap-3">
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary/20 text-[11px] font-bold text-primary mt-0.5">
+                        2
+                      </span>
+                      <div>
+                        <p className="font-medium mb-1">Sign in</p>
+                        <p className="text-muted-foreground">
+                          Start <code className="text-xs bg-muted px-1 py-0.5 rounded">gemini</code> and run{" "}
+                          <code className="text-xs bg-muted px-1 py-0.5 rounded">/mcp auth finlynq</code>. A
+                          browser window opens the Finlynq authorization page; click <strong>Allow</strong>.
+                          Run <code className="text-xs bg-muted px-1 py-0.5 rounded">/mcp</code> to see the
+                          Finlynq tools.
+                        </p>
+                      </div>
+                    </li>
+                    <li className="flex gap-3">
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary/20 text-[11px] font-bold text-primary mt-0.5">
+                        3
+                      </span>
+                      <div className="flex-1 min-w-0">
+                        <p className="font-medium mb-2">
+                          Or use an API key instead: add this to{" "}
+                          <code className="text-xs bg-muted px-1 py-0.5 rounded">~/.gemini/settings.json</code>
+                        </p>
+                        <div className="relative">
+                          <pre className="text-xs bg-muted rounded-lg p-4 overflow-x-auto text-muted-foreground leading-relaxed pe-10">
+                            {geminiConfig}
+                          </pre>
+                          <CopyButton text={geminiConfig} />
+                        </div>
+                        <p className="text-xs text-muted-foreground mt-2">
+                          Use <code className="bg-muted px-1 py-0.5 rounded">httpUrl</code>, not{" "}
+                          <code className="bg-muted px-1 py-0.5 rounded">url</code>: in Gemini CLI,{" "}
+                          <code className="bg-muted px-1 py-0.5 rounded">url</code> is the older SSE transport.
+                        </p>
+                      </div>
+                    </li>
+                  </ol>
+                </div>
+              </div>
+            )}
+
             {activeTab === "cursor" && (
               <ol className="space-y-5 text-sm text-foreground">
                 <p className="text-sm text-muted-foreground">
@@ -737,7 +885,7 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
                       <code className="text-xs bg-muted px-1 py-0.5 rounded">~/.cursor/mcp.json</code>
                     </p>
                     <div className="relative">
-                      <pre className="text-xs bg-muted rounded-lg p-4 overflow-x-auto text-muted-foreground leading-relaxed pr-10">
+                      <pre className="text-xs bg-muted rounded-lg p-4 overflow-x-auto text-muted-foreground leading-relaxed pe-10">
                         {cursorConfig}
                       </pre>
                       <CopyButton text={cursorConfig} />
@@ -793,7 +941,7 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
                   <div className="flex-1 min-w-0">
                     <p className="font-medium mb-2">Enter this URL for the HTTP transport</p>
                     <div className="relative">
-                      <pre className="text-xs bg-muted rounded-lg p-4 overflow-x-auto text-muted-foreground pr-10">
+                      <pre className="text-xs bg-muted rounded-lg p-4 overflow-x-auto text-muted-foreground pe-10">
                         {mcpUrl}
                       </pre>
                       <CopyButton text={mcpUrl} />
@@ -829,7 +977,7 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
                   <div className="flex-1 min-w-0">
                     <p className="font-medium mb-2">Add the Finlynq server</p>
                     <div className="relative">
-                      <pre className="text-xs bg-muted rounded-lg p-4 overflow-x-auto text-muted-foreground leading-relaxed pr-10">
+                      <pre className="text-xs bg-muted rounded-lg p-4 overflow-x-auto text-muted-foreground leading-relaxed pe-10">
                         {windsurfConfig}
                       </pre>
                       <CopyButton text={windsurfConfig} />
@@ -875,7 +1023,7 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
                     Works with any MCP client that supports Streamable HTTP:
                   </p>
                   <div className="relative">
-                    <pre className="text-xs bg-muted rounded-lg p-4 overflow-x-auto text-muted-foreground pr-10">
+                    <pre className="text-xs bg-muted rounded-lg p-4 overflow-x-auto text-muted-foreground pe-10">
                       {mcpUrl}
                     </pre>
                     <CopyButton text={mcpUrl} />
@@ -891,7 +1039,7 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
                     For self-hosted setups. Requires building the MCP server first:
                   </p>
                   <div className="relative mb-2">
-                    <pre className="text-xs bg-muted rounded-lg p-4 overflow-x-auto text-muted-foreground leading-relaxed pr-10">
+                    <pre className="text-xs bg-muted rounded-lg p-4 overflow-x-auto text-muted-foreground leading-relaxed pe-10">
                       {stdioConfig}
                     </pre>
                     <CopyButton text={stdioConfig} />
@@ -928,7 +1076,7 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
             {examplePrompts.map((item, i) => (
               <button
                 key={i}
-                className="group flex items-start gap-3 rounded-lg border border-border/50 bg-card p-3 hover:border-primary/30 hover:bg-card/80 transition-colors text-left"
+                className="group flex items-start gap-3 rounded-lg border border-border/50 bg-card p-3 hover:border-primary/30 hover:bg-card/80 transition-colors text-start"
                 onClick={() => navigator.clipboard.writeText(item.prompt)}
                 title="Click to copy"
               >
@@ -955,7 +1103,7 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
               <button
                 key={ex.title}
                 onClick={() => navigator.clipboard.writeText(ex.prompt)}
-                className="group flex flex-col gap-2 rounded-xl border border-border/50 bg-card p-4 text-left hover:border-primary/30 transition-colors"
+                className="group flex flex-col gap-2 rounded-xl border border-border/50 bg-card p-4 text-start hover:border-primary/30 transition-colors"
                 title="Click to copy prompt"
               >
                 <div className="flex items-center gap-2">
@@ -999,7 +1147,7 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
                   </div>
                   <button
                     onClick={() => navigator.clipboard.writeText(group.example)}
-                    className="flex items-start gap-2 rounded-lg border border-border/50 bg-muted/40 px-3 py-2 text-left text-xs text-muted-foreground hover:border-primary/30 hover:text-foreground transition-colors"
+                    className="flex items-start gap-2 rounded-lg border border-border/50 bg-muted/40 px-3 py-2 text-start text-xs text-muted-foreground hover:border-primary/30 hover:text-foreground transition-colors"
                     title="Click to copy prompt"
                   >
                     <Copy className="mt-0.5 h-3 w-3 shrink-0 opacity-50" />
@@ -1046,7 +1194,7 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
                 <span className="text-muted-foreground text-xs group-open:rotate-180 transition-transform">▾</span>
               </summary>
               <div className="px-5 pb-4 text-sm text-muted-foreground leading-relaxed">
-                Sign out of the integration (<strong>Settings → Integrations → Finlynq → Sign out</strong>),
+                Disconnect the connector (<strong>Settings → Connectors → Finlynq → Disconnect</strong>),
                 then restart the OAuth flow from the Claude side. Most common cause: your session expired
                 after a Finlynq deploy. We rotate <code className="bg-muted px-1 rounded text-xs">DEPLOY_GENERATION</code>{" "}
                 on every release, which force-logs out in-flight tokens for security. Re-OAuth and you&apos;re
@@ -1060,8 +1208,8 @@ export function McpGuide({ embedded = false }: { embedded?: boolean }) {
                 <span className="text-muted-foreground text-xs group-open:rotate-180 transition-transform">▾</span>
               </summary>
               <div className="px-5 pb-4 text-sm text-muted-foreground leading-relaxed">
-                Bearer token expired or missing. For Claude.ai web, re-add the integration from{" "}
-                <strong>Settings → Integrations</strong>. For Claude Desktop (which authenticates over OAuth
+                Bearer token expired or missing. For Claude.ai web, re-add the connector from{" "}
+                <strong>Settings → Connectors</strong>. For Claude Desktop (which authenticates over OAuth
                 via <code className="bg-muted px-1 rounded text-xs">mcp-remote</code>), delete{" "}
                 <code className="bg-muted px-1 rounded text-xs">~/.mcp-auth</code> and restart the app to
                 re-run the approval. For Cursor / Windsurf using API-key auth, generate a fresh key at{" "}

@@ -7,9 +7,37 @@
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
+  BudgetWriteError,
+  runBudgetFill,
+  setAccountBudgetRole,
+  setBudgetAdjustment,
+  setBudgetCell,
+  setCarryover,
+  updateLineSettings,
+} from "../../src/lib/budgets/write";
+import { fillBodySchema } from "../../src/lib/budgets/schemas";
+import { formatBudgetStructure, parseBudgetStructure } from "../../src/lib/budgets/structure";
+import { getBudgetStructure, setBudgetStructure } from "../../src/lib/budgets/structure-server";
+import {
+  createBudgetRule,
+  deleteBudgetRule,
+  loadLineRulesView,
+  loadMoneyCtx,
+  loadRules,
+  recomputeRuleLines,
+  updateBudgetRule,
+} from "../../src/lib/budgets/rule-store";
+import type { BudgetRuleView, RuleIncrease } from "../../src/lib/budgets/rules";
+import type { BudgetRole } from "../../src/lib/budgets/lines";
+import { getDisplayCurrency } from "../../src/lib/fx-service";
+import { splitMismatch, splitMismatchMessage } from "../../src/lib/transactions/split-balance";
+import { normalizeExternalId } from "../../src/lib/transactions/external-id";
+import { rememberPayee, rememberPayeeIfChanged } from "../../src/lib/payees/store";
+import {
   q,
   text,
   err,
+  dataResponse,
   suggestionList,
   resolveAccountStrict,
   resolveCategoryStrict,
@@ -109,31 +137,314 @@ import {
 } from "../../src/lib/portfolio/lots/types";
 import { registerManageTool } from "./_consolidate";
 
+/** A budget rule's increase (plan/budget-rules.md): counted from the rule's start, never in the start month. */
+const budgetRuleIncrease = z
+  .object({
+    mode: z.enum(["percent", "amount"]),
+    value: z.number().describe("Percent (3 = +3%) or an amount; negative lowers."),
+    every: z.enum(["month", "year"]).describe("month compounds monthly; year steps once a year in step_month."),
+    step_month: z.number().int().min(1).max(12).optional().describe("every year: the month the step lands in (1-12, default 1 = January)."),
+  })
+  .nullable()
+  .optional()
+  .describe("Optional increase; null removes it (update_rule).");
+
 export function registerTransactionsTools(server: McpServer, ctx: PgToolContext) {
   const { db, userId, dek } = ctx;
 
   type ToolResult = { content: Array<{ type: "text"; text: string }> };
 
-  // ── manage_budgets op handlers (lifted VERBATIM) ───────────────────────────
-  async function opBudgetSet(args: { category?: string; category_id?: number; month: string; amount: number }): Promise<ToolResult> {
-    const { category, category_id, month, amount } = args;
+  // ── manage_budgets op handlers ─────────────────────────────────────────────
+  // Budget v2 (2026-10-30): writes go through src/lib/budgets/write.ts, shared
+  // with the REST routes, so a budget is always stored in the display currency
+  // (the old INSERT named no currency and the column default stamped CAD).
+
+  /** Resolve `category_id` / `category` to an id, or a ready error result. */
+  async function resolveBudgetCategory(args: { category?: string; category_id?: number }): Promise<{ id: number } | { report: ToolResult }> {
     // FINLYNQ-267: `category_id` FK fast-path wins; a name resolves via the
     // shared envelope (mistyped → refuse, 2+ → ambiguous). Requires a DEK for
     // the name path (categories are encrypted post Stream D Phase 4).
-    if (category_id == null && !dek) return err("Cannot resolve category name without an unlocked DEK (Stream D Phase 4). Pass `category_id`.");
+    if (args.category_id == null && !dek) {
+      return { report: err("Cannot resolve category name without an unlocked DEK (Stream D Phase 4). Pass `category_id`.") };
+    }
     const rawCats = await q(db, sql`SELECT id, name_ct FROM categories WHERE user_id = ${userId}`);
     const allCats = decryptNameish(rawCats, dek);
-    const out = resolveOrReport("category", resolveEntity({ entity: "category", id: category_id, name: category, options: allCats }));
-    if ("report" in out) return out.report;
-    const cat = { id: out.id };
+    const out = resolveOrReport("category", resolveEntity({ entity: "category", id: args.category_id, name: args.category, options: allCats }));
+    if ("report" in out) return { report: out.report };
+    return { id: out.id };
+  }
 
-    const existing = await q(db, sql`SELECT id FROM budgets WHERE user_id = ${userId} AND category_id = ${cat.id} AND month = ${month}`);
-    if (existing.length) {
-      await db.execute(sql`UPDATE budgets SET amount = ${amount} WHERE id = ${existing[0].id}`);
-    } else {
-      await db.execute(sql`INSERT INTO budgets (user_id, category_id, month, amount) VALUES (${userId}, ${cat.id}, ${month}, ${amount})`);
+  /** An expense category group the user has, or an error result. */
+  async function checkExpenseGroup(group: string): Promise<ToolResult | null> {
+    const rows = await q(db, sql`SELECT 1 FROM categories WHERE user_id = ${userId} AND type = 'E' AND "group" = ${group} LIMIT 1`);
+    return rows.length ? null : err(`No expense category group named "${group}".`);
+  }
+
+  /** The line key for `group` or a category argument. */
+  async function budgetLineKey(args: { category?: string; category_id?: number; group?: string; attribute_value_id?: number }): Promise<{ key: string; label: string } | { report: ToolResult }> {
+    // GH #509: a value of the attribute the budget is built on (write.ts checks it).
+    if (args.attribute_value_id != null) return { key: `v:${args.attribute_value_id}`, label: `attribute value #${args.attribute_value_id}` };
+    if (args.group != null) {
+      const bad = await checkExpenseGroup(args.group);
+      if (bad) return { report: bad };
+      return { key: `g:${args.group}`, label: `group "${args.group}"` };
     }
-    return text({ success: true, data: { message: `Budget set: ${category ?? `category #${cat.id}`} = $${amount} for ${month}` } });
+    const cat = await resolveBudgetCategory(args);
+    if ("report" in cat) return cat;
+    return { key: `c:${cat.id}`, label: args.category ?? `category #${cat.id}` };
+  }
+
+  function budgetWriteFailure(e: unknown): ToolResult {
+    if (e instanceof BudgetWriteError) return err(e.message);
+    throw e;
+  }
+
+  async function opBudgetSet(args: { category?: string; category_id?: number; group?: string; attribute_value_id?: number; month: string; amount: number }): Promise<ToolResult> {
+    const line = await budgetLineKey(args);
+    if ("report" in line) return line.report;
+    const currency = await getDisplayCurrency(userId);
+    try {
+      await setBudgetCell(userId, currency, line.key, args.month, args.amount);
+    } catch (e) {
+      return budgetWriteFailure(e);
+    }
+    return text({ success: true, data: { message: `Budget set: ${line.label} = ${args.amount} ${currency} for ${args.month}`, key: line.key, currency } });
+  }
+
+  async function opBudgetFill(args: z.infer<typeof fillBodySchema>): Promise<ToolResult> {
+    try {
+      const res = await runBudgetFill(userId, dek, args);
+      if (args.mode === "rules") {
+        return dataResponse({
+          preview: !res.applied,
+          rules_added: res.applied ? res.rules.length : 0,
+          first_month_total: res.total,
+          currency: res.currency,
+          rules: res.rules.slice(0, 200).map((r) => ({
+            key: r.key,
+            line: r.name,
+            amount: r.amount,
+            start_month: r.startMonth,
+            end_month: r.endMonth,
+            increase: r.increase,
+            months: r.months,
+            replaces: r.replaces,
+          })),
+          truncated: res.rules.length > 200,
+          next: res.applied
+            ? undefined
+            : res.rules.length
+              ? "Call again with preview: false to add these rules. `replaces` lists the line's existing rules that will be ended or removed; months that have ended keep their budgets."
+              : "Nothing to fill.",
+        });
+      }
+      return dataResponse({
+        preview: !res.applied,
+        saved: res.applied ? res.rows.length : 0,
+        total: res.total,
+        currency: res.currency,
+        rows: res.rows.slice(0, 200),
+        truncated: res.rows.length > 200,
+        next: res.applied ? undefined : res.rows.length ? "Call again with preview: false to save these budgets." : "Nothing to fill.",
+      });
+    } catch (e) {
+      return budgetWriteFailure(e);
+    }
+  }
+
+  async function opBudgetSettings(args: {
+    category?: string; category_id?: number; group?: string; attribute_value_id?: number; account_id?: number; month?: string;
+    excluded?: boolean; rollover?: boolean; rollover_negative?: "carry" | "reset"; by_group?: boolean; side?: "income" | "expense";
+    account_role?: "categories" | "debt_payment" | "excluded" | "automatic"; payment_amount?: number | null;
+  }): Promise<ToolResult> {
+    try {
+      if (args.account_id != null) {
+        if (args.account_role === undefined && args.payment_amount === undefined) return err("Pass `account_role` and/or `payment_amount`.");
+        const role = args.account_role === undefined ? undefined : args.account_role === "automatic" ? null : args.account_role;
+        if (role === undefined) {
+          const cur = await q(db, sql`SELECT budget_role FROM accounts WHERE id = ${args.account_id} AND user_id = ${userId}`);
+          if (!cur.length) return err("Account not found.");
+          await setAccountBudgetRole(userId, args.account_id, (cur[0].budget_role ?? null) as BudgetRole | null, args.payment_amount);
+        } else {
+          await setAccountBudgetRole(userId, args.account_id, role, args.payment_amount);
+        }
+        return dataResponse({ account_id: args.account_id, account_role: args.account_role ?? "unchanged" });
+      }
+      const month = args.month ?? new Date().toISOString().slice(0, 7);
+      const currency = await getDisplayCurrency(userId);
+      let target: { categoryId: number } | { group: string } | { valueId: number };
+      if (args.attribute_value_id != null) {
+        target = { valueId: args.attribute_value_id };
+      } else if (args.group != null) {
+        const bad = await checkExpenseGroup(args.group);
+        if (bad) return bad;
+        target = { group: args.group };
+      } else {
+        const cat = await resolveBudgetCategory(args);
+        if ("report" in cat) return cat.report;
+        target = { categoryId: cat.id };
+      }
+      const res = await updateLineSettings(
+        userId,
+        currency,
+        target,
+        { excluded: args.excluded, rollover: args.rollover, rolloverNegative: args.rollover_negative, byGroup: args.by_group, side: args.side },
+        month,
+      );
+      return dataResponse({ ...res, month });
+    } catch (e) {
+      return budgetWriteFailure(e);
+    }
+  }
+
+  async function opBudgetStructure(args: { structure?: string }): Promise<ToolResult> {
+    try {
+      if (args.structure) await setBudgetStructure(userId, parseBudgetStructure(args.structure));
+      const s = await getBudgetStructure(userId);
+      return dataResponse({
+        structure: formatBudgetStructure(s),
+        changed: !!args.structure,
+        note: args.structure
+          ? "Past months now show under this structure too. Lines start empty: fill them (op:'fill', e.g. source average) if needed."
+          : undefined,
+      });
+    } catch (e) {
+      return budgetWriteFailure(e);
+    }
+  }
+
+  async function opBudgetCarryover(args: { category?: string; category_id?: number; group?: string; attribute_value_id?: number; month: string; amount: number | null }): Promise<ToolResult> {
+    const line = await budgetLineKey(args);
+    if ("report" in line) return line.report;
+    try {
+      const currency = await getDisplayCurrency(userId);
+      await setCarryover(userId, currency, line.key, args.month, args.amount);
+      return dataResponse({ key: line.key, month: args.month, carriedIn: args.amount, currency });
+    } catch (e) {
+      return budgetWriteFailure(e);
+    }
+  }
+
+  // ── Budget rules (plan/budget-rules.md) ────────────────────────────────────
+  // Thin wrappers over rule-store.ts / write.ts, the same functions the REST
+  // routes call. Rules fill the current month and later only; months that
+  // have ended keep their budgets.
+
+  type RuleIncreaseArg = { mode: "percent" | "amount"; value: number; every: "month" | "year"; step_month?: number } | null | undefined;
+  const toIncrease = (inc: RuleIncreaseArg): RuleIncrease | null | undefined =>
+    inc === undefined ? undefined : inc === null ? null : { mode: inc.mode, value: inc.value, every: inc.every, ...(inc.every === "year" ? { stepMonth: inc.step_month ?? 1 } : {}) };
+
+  const ruleOut = (r: BudgetRuleView & { fromMonthAmount?: number | null }) => ({
+    rule_id: r.id,
+    amount: r.amount,
+    currency: r.currency,
+    start_month: r.startMonth,
+    end_month: r.endMonth,
+    increase: r.increase
+      ? { mode: r.increase.mode, value: r.increase.value, every: r.increase.every, ...(r.increase.every === "year" ? { step_month: r.increase.stepMonth ?? 1 } : {}) }
+      : null,
+    ...(r.fromMonthAmount !== undefined ? { amount_first_open_month: r.fromMonthAmount } : {}),
+  });
+
+  async function opBudgetRules(args: { category?: string; category_id?: number; group?: string; attribute_value_id?: number; month?: string }): Promise<ToolResult> {
+    const line = await budgetLineKey(args);
+    if ("report" in line) return line.report;
+    try {
+      const view = await loadLineRulesView(userId, line.key, args.month ?? new Date().toISOString().slice(0, 7));
+      return dataResponse({
+        key: line.key,
+        currency: view.currency,
+        rules: view.rules.map(ruleOut),
+        first_open_month: view.from,
+        next_12_months: view.months.map((m) => ({
+          month: m.month,
+          from_rules: m.fromRules,
+          adjustment: m.adjustment,
+          only_this_amount: m.override,
+          budget: m.total,
+        })),
+        note: "Rules fill the current month and later; months that have ended keep their budgets.",
+      });
+    } catch (e) {
+      return budgetWriteFailure(e);
+    }
+  }
+
+  async function opBudgetAddRule(args: {
+    category?: string; category_id?: number; group?: string; attribute_value_id?: number;
+    amount: number; start_month: string; end_month?: string | null; increase?: RuleIncreaseArg;
+  }): Promise<ToolResult> {
+    const line = await budgetLineKey(args);
+    if ("report" in line) return line.report;
+    try {
+      const { id } = await createBudgetRule(userId, line.key, {
+        amount: args.amount,
+        startMonth: args.start_month,
+        endMonth: args.end_month ?? null,
+        increase: toIncrease(args.increase) ?? null,
+      });
+      const [rule] = (await loadRules(userId, line.key)).filter((r) => r.id === id);
+      return dataResponse({ key: line.key, rule: rule ? ruleOut(rule) : { rule_id: id }, next: "Read the months with op:'rules'." });
+    } catch (e) {
+      return budgetWriteFailure(e);
+    }
+  }
+
+  async function opBudgetUpdateRule(args: {
+    rule_id: number; amount?: number; start_month?: string; end_month?: string | null; increase?: RuleIncreaseArg;
+  }): Promise<ToolResult> {
+    try {
+      const existing = (await loadRules(userId)).find((r) => r.id === args.rule_id);
+      if (!existing) return err("Rule not found.");
+      // Fields left out keep their value; end_month / increase null clears them.
+      const increase = toIncrease(args.increase);
+      await updateBudgetRule(userId, args.rule_id, {
+        amount: args.amount ?? existing.amount,
+        startMonth: args.start_month ?? existing.startMonth,
+        endMonth: args.end_month === undefined ? existing.endMonth : args.end_month,
+        increase: increase === undefined ? existing.increase : increase,
+      });
+      const [rule] = (await loadRules(userId)).filter((r) => r.id === args.rule_id);
+      return dataResponse({ rule: rule ? ruleOut(rule) : { rule_id: args.rule_id } });
+    } catch (e) {
+      return budgetWriteFailure(e);
+    }
+  }
+
+  async function opBudgetDeleteRule(args: { rule_id: number }): Promise<ToolResult> {
+    try {
+      await deleteBudgetRule(userId, args.rule_id);
+      return dataResponse({ rule_id: args.rule_id, deleted: true, note: "Months that have ended keep their budgets." });
+    } catch (e) {
+      return budgetWriteFailure(e);
+    }
+  }
+
+  async function opBudgetAdjust(args: {
+    category?: string; category_id?: number; group?: string; attribute_value_id?: number; month: string;
+    adjustment?: number | null; only_this_amount?: number | null;
+  }): Promise<ToolResult> {
+    if (args.adjustment === undefined && args.only_this_amount === undefined) {
+      return err("Pass `adjustment` and/or `only_this_amount`.");
+    }
+    const line = await budgetLineKey(args);
+    if ("report" in line) return line.report;
+    try {
+      await setBudgetAdjustment(userId, line.key, args.month, { adjustment: args.adjustment, override: args.only_this_amount });
+      const view = await loadLineRulesView(userId, line.key, args.month);
+      const m = view.months.find((x) => x.month === args.month);
+      return dataResponse({
+        key: line.key,
+        month: args.month,
+        from_rules: m?.fromRules ?? null,
+        adjustment: m?.adjustment ?? null,
+        only_this_amount: m?.override ?? false,
+        budget: m?.total ?? null,
+        currency: view.currency,
+      });
+    } catch (e) {
+      return budgetWriteFailure(e);
+    }
   }
 
   async function opBudgetDelete(args: { category?: string; category_id?: number; month: string }): Promise<ToolResult> {
@@ -153,6 +464,12 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
     if (!existing.length) return err(`No budget found for "${cat.name ?? `category #${cat.id}`}" in ${month}`);
 
     await db.execute(sql`DELETE FROM budgets WHERE id = ${existing[0].id} AND user_id = ${userId}`);
+    // A current-or-later month a budget rule covers keeps the rules' amount:
+    // only what was typed goes (plan/budget-rules.md).
+    const hasRules = await q(db, sql`SELECT id FROM budget_rules WHERE user_id = ${userId} AND category_id = ${cat.id} LIMIT 1`);
+    if (hasRules.length) {
+      await recomputeRuleLines(userId, await loadMoneyCtx(userId), { keys: [`c:${cat.id}`], from: month, to: month });
+    }
     // Issue #211: budgets are per-tx-cache-irrelevant but invalidate for
     // any future budget-aware tx surface.
     invalidateUserTxCache(userId);
@@ -162,14 +479,103 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
   registerManageTool(
     server,
     "manage_budgets",
-    "Manage per-category monthly budgets: `op` selects set / delete. set: create or update a budget (`category`, `month` YYYY-MM, `amount` > 0). delete: remove a budget for a category/month. Use get_budget_summary to READ budget vs actuals.",
+    "Manage the monthly cash-flow budget and its budget rules; `op` picks the action. set/delete: one month's budget for a category (income = expected income), a one-line `group` or an attribute_value_id. fill: fill months from a source; mode:'rules' adds a rule per line; previews unless preview:false. Rules: an amount from start_month to an optional end_month, optionally rising; they fill the current month and later, never ended months. rules: a line's rules + next 12 months. add_rule / update_rule / delete_rule. adjust: a month's adjustment or only_this_amount. settings: leave out, by_group, side, rollover, account_role. structure: read or switch what the budget is built on (groups, leaf or a category attribute). carryover: pin what a rollover line carries in (0 resets). Display currency. Read with get_budget_summary.",
     z.discriminatedUnion("op", [
       z.object({
         op: z.literal("set"),
-        category: z.string().optional().describe("Category name (mistyped/unmatched is REFUSED; 2+ match → ambiguous). Pass this OR `category_id`."),
+        category: z.string().optional().describe("Category name (mistyped/unmatched is REFUSED; 2+ match → ambiguous). Pass this, `category_id` or `group`."),
         category_id: z.number().int().positive().optional().describe("Category FK fast-path — wins over the fuzzy `category` name."),
+        group: z.string().optional().describe("An expense category group budgeted as one line (see settings by_group)."),
+        attribute_value_id: z.number().int().positive().optional().describe("A value of the attribute the budget is built on (op:'structure'), budgeted as one line; with settings also its side or one-line flag."),
         month: ymPeriod.describe("Month (YYYY-MM)"),
-        amount: z.number().positive().describe("Budget amount (must be > 0)"),
+        amount: z.number().nonnegative().describe("Budget amount in the display currency"),
+      }),
+      fillBodySchema.extend({
+        op: z.literal("fill"),
+        preview: z.boolean().default(true).describe("true (default) returns the rows without saving."),
+        mode: z
+          .enum(["values", "this_month", "rules"])
+          .optional()
+          .describe(
+            "values (default): one value per month. this_month: the first month only, ignoring the line's rules there. rules: one budget rule per line from the first month (to the last month, or for good with noEnd), carrying `adjust` as the rule's increase; the line's overlapping rules are ended.",
+          ),
+        noEnd: z.boolean().optional().describe("mode rules: the rule never ends."),
+      }),
+      z.object({
+        op: z.literal("rules"),
+        category: z.string().optional().describe("Category name. Pass this, `category_id` or `group`."),
+        category_id: z.number().int().positive().optional(),
+        group: z.string().optional().describe("Expense category group budgeted as one line."),
+        attribute_value_id: z.number().int().positive().optional().describe("A value of the attribute the budget is built on (op:'structure'), budgeted as one line; with settings also its side or one-line flag."),
+        month: ymPeriod.optional().describe("First month to show (default: this month; a month that has ended shows from this month)."),
+      }),
+      z.object({
+        op: z.literal("add_rule"),
+        category: z.string().optional().describe("Category name. Pass this, `category_id` or `group`."),
+        category_id: z.number().int().positive().optional(),
+        group: z.string().optional().describe("Expense category group budgeted as one line."),
+        attribute_value_id: z.number().int().positive().optional().describe("A value of the attribute the budget is built on (op:'structure'), budgeted as one line; with settings also its side or one-line flag."),
+        amount: z.number().nonnegative().describe("Amount a month in the display currency."),
+        start_month: ymPeriod.describe("First month the rule counts (YYYY-MM). A past start never changes months that have ended."),
+        end_month: ymPeriod.nullable().optional().describe("Last month (YYYY-MM); omit or null for no end."),
+        increase: budgetRuleIncrease,
+      }),
+      z.object({
+        op: z.literal("update_rule"),
+        rule_id: z.number().int().positive().describe("From op:'rules'."),
+        amount: z.number().nonnegative().optional(),
+        start_month: ymPeriod.optional().describe("Moving it restarts the increase count from the new start."),
+        end_month: ymPeriod.nullable().optional().describe("null = no end."),
+        increase: budgetRuleIncrease,
+      }),
+      z.object({
+        op: z.literal("delete_rule"),
+        rule_id: z.number().int().positive().describe("From op:'rules'."),
+      }),
+      z.object({
+        op: z.literal("adjust"),
+        category: z.string().optional().describe("Category name. Pass this, `category_id` or `group`."),
+        category_id: z.number().int().positive().optional(),
+        group: z.string().optional(),
+        attribute_value_id: z.number().int().positive().optional().describe("A value of the attribute the budget is built on (op:'structure'), budgeted as one line; with settings also its side or one-line flag."),
+        month: ymPeriod.describe("The current month or later (YYYY-MM)."),
+        adjustment: z.number().nullable().optional().describe("Added to the rules' amount (negative takes off; the month may go below 0). null = none."),
+        only_this_amount: z.number().nullable().optional().describe("Use only this amount this month, ignoring the rules; null stops it."),
+      }),
+      z.object({
+        op: z.literal("settings"),
+        category: z.string().optional().describe("Category name. Pass this, `category_id`, `group` or `account_id`."),
+        category_id: z.number().int().positive().optional(),
+        group: z.string().optional().describe("Expense category group name."),
+        attribute_value_id: z.number().int().positive().optional().describe("A value of the attribute the budget is built on (op:'structure'), budgeted as one line; with settings also its side or one-line flag."),
+        account_id: z.number().int().positive().optional().describe("Set how this account counts in the budget."),
+        month: ymPeriod.optional().describe("Month the change starts (rollover turns on or off from here, earlier months keep theirs; budgets moved into a group). Default: this month."),
+        excluded: z.boolean().optional().describe("Leave the category/group out of the budget."),
+        rollover: z.boolean().optional().describe("Roll leftover into the next month (spending only)."),
+        rollover_negative: z.enum(["carry", "reset"]).optional().describe("Whether overspending carries as a negative or resets to 0."),
+        by_group: z.boolean().optional().describe("Budget the group (or attribute value) as one line; its categories' budgets from `month` on are added into it."),
+        side: z.enum(["income", "expense"]).optional().describe("Top-level attribute values only: whether the branch counts as income or spending (default spending)."),
+        account_role: z.enum(["categories", "debt_payment", "excluded", "automatic"]).optional().describe("categories: count purchases by category. debt_payment: payments into it are one debt line (interest included). excluded: not counted. automatic: debt_payment for accounts linked to a mortgage/lease/loan/student loan, else categories."),
+        payment_amount: z.number().nonnegative().nullable().optional().describe("Planned monthly payment for a debt_payment account with no loan schedule."),
+      }),
+      z.object({
+        op: z.literal("carryover"),
+        category: z.string().optional(),
+        category_id: z.number().int().positive().optional(),
+        group: z.string().optional(),
+        attribute_value_id: z.number().int().positive().optional().describe("A value of the attribute the budget is built on (op:'structure'), budgeted as one line; with settings also its side or one-line flag."),
+        month: ymPeriod.describe("Month whose carried-in amount to pin"),
+        amount: z.number().nullable().describe("Amount carried in; 0 resets; null removes the pin."),
+      }),
+      z.object({
+        op: z.literal("structure"),
+        structure: z
+          .string()
+          .regex(/^(groups|leaf|attr:[1-9]\d*)$/)
+          .optional()
+          .describe(
+            "Omit to read. groups: categories, or category groups as one line (default). leaf: categories only, viewable by any attribute. attr:<attribute_id>: budget on that category attribute's values. Switching changes how PAST months show too; nothing is deleted and switching back restores the old lines.",
+          ),
       }),
       z.object({
         op: z.literal("delete"),
@@ -184,6 +590,26 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
           return opBudgetSet(input);
         case "delete":
           return opBudgetDelete(input);
+        case "fill": {
+          const { op: _op, ...fill } = input;
+          return opBudgetFill(fill);
+        }
+        case "settings":
+          return opBudgetSettings(input);
+        case "structure":
+          return opBudgetStructure(input);
+        case "carryover":
+          return opBudgetCarryover(input);
+        case "rules":
+          return opBudgetRules(input);
+        case "add_rule":
+          return opBudgetAddRule(input);
+        case "update_rule":
+          return opBudgetUpdateRule(input);
+        case "delete_rule":
+          return opBudgetDeleteRule(input);
+        case "adjust":
+          return opBudgetAdjust(input);
       }
     },
   );
@@ -215,11 +641,25 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
     enteredCurrency?: string;
     tradeLinkId?: string;
     dryRun?: boolean;
+    external_id?: string;
   };
+  /** GH #450 — the transaction in this account carrying this external id, if any. */
+  async function findByExternalId(accountId: number, externalId: string): Promise<{ id: number; date: string; amount: number } | null> {
+    const rows = await q(db, sql`
+      SELECT id, date, amount FROM transactions
+       WHERE user_id = ${userId} AND account_id = ${accountId} AND external_id = ${externalId}
+       LIMIT 1
+    `);
+    if (!rows.length) return null;
+    return { id: Number(rows[0].id), date: String(rows[0].date), amount: Number(rows[0].amount) };
+  }
   async function opTxRecord(argsObj: RecordTxArgs): Promise<ToolResult> {
       const { amount, payee, date, account, account_id, category, category_id, note, tags, portfolioHoldingId, portfolioHolding, quantity, enteredAmount, enteredCurrency, tradeLinkId, dryRun } = argsObj;
       const today = new Date().toISOString().split("T")[0];
       const txDate = date ?? today;
+      // GH #450 — check the caller's external id before anything is resolved.
+      const extId = normalizeExternalId(argsObj.external_id);
+      if (!extId.ok) return err(extId.message);
 
       const rawAccounts = await q(db, sql`
         SELECT id, currency, name_ct, alias_ct FROM accounts WHERE user_id = ${userId}
@@ -395,6 +835,27 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
       const resolvedCategory = catId ? { id: catId, name: String(catName ?? "") } : null;
       const resolvedHolding = resolvedHoldingId != null ? { id: resolvedHoldingId } : null;
 
+      // GH #450 — this account already has a transaction with this external
+      // id: report it instead of recording the charge a second time.
+      if (extId.value) {
+        const already = await findByExternalId(Number(acct.id), extId.value);
+        if (already) {
+          return text({
+            success: true,
+            data: {
+              alreadyRecorded: true,
+              ...(dryRun ? { dryRun: true } : {}),
+              transactionId: already.id,
+              externalId: extId.value,
+              date: already.date,
+              amount: already.amount,
+              resolvedAccount: resolvedAccountInfo,
+              message: `Nothing recorded: transaction #${already.id} in ${acct.name} already has external_id "${extId.value}".`,
+            },
+          });
+        }
+      }
+
       if (dryRun) {
         // Validation + resolution complete; no DB write, no cache invalidation.
         // Shape mirrors the success path so callers can swap `dryRun: true`
@@ -465,12 +926,15 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
           portfolioHoldingId: resolvedHoldingId,
           quantity: quantity ?? null,
           tradeLinkId: tradeLinkId ?? null,
+          externalId: extId.value,
           source: "mcp_http",
         },
         dek,
       );
 
       invalidateUserTxCache(userId);
+      // Keep the Payee field's suggestion list current (never fails the write).
+      await rememberPayee(userId, dek, payee, catId ?? null);
 
       // Portfolio lot tracking — open/close a lot for any row touching a
       // holding with non-zero quantity. Soft-fails internally; never
@@ -510,6 +974,7 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
           updatedAt: created?.updatedAt,
           source: created?.source,
           tradeLinkId: created?.tradeLinkId ?? null,
+          ...(extId.value ? { externalId: extId.value } : {}),
           resolvedAccount: resolvedAccountInfo,
           resolvedCategory,
           resolvedHolding,
@@ -538,6 +1003,7 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
       enteredAmount?: number;
       enteredCurrency?: string;
       tradeGroupKey?: string;
+      external_id?: string;
     }>;
     account_id?: number;
     dryRun?: boolean;
@@ -703,7 +1169,12 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
         warnings?: string[];
         dryRun?: boolean;
         wouldBeId?: null;
+        alreadyRecorded?: boolean;
+        externalId?: string;
       }[] = [];
+      // GH #450 — external ids seen earlier in THIS batch, per account, so a
+      // dry run (which writes nothing) also reports a repeat inside the batch.
+      const batchExternalIds = new Set<string>();
       // Issue #90 — capture every committed row so the post-loop scan can
       // surface possible-duplicate hints. Plaintext payee here; the scan
       // helper compares decoded values, not ciphertexts.
@@ -774,6 +1245,33 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
             continue;
           }
           const resolvedAccountInfo = { id: Number(acct.id), name: String(acct.name ?? "") };
+
+          // GH #450 — a row whose external id this account already has is
+          // reported (with the existing transaction's id), not recorded again.
+          const rowExt = normalizeExternalId(t.external_id);
+          if (!rowExt.ok) {
+            results.push({ index: i, success: false, message: rowExt.message, resolvedAccount: resolvedAccountInfo });
+            continue;
+          }
+          if (rowExt.value) {
+            const batchKey = `${Number(acct.id)}|${rowExt.value}`;
+            const already = await findByExternalId(Number(acct.id), rowExt.value);
+            if (already || batchExternalIds.has(batchKey)) {
+              results.push({
+                index: i,
+                success: true,
+                alreadyRecorded: true,
+                transactionId: already ? already.id : null,
+                externalId: rowExt.value,
+                message: already
+                  ? `Nothing recorded: transaction #${already.id} already has external_id "${rowExt.value}".`
+                  : `Nothing recorded: an earlier row in this batch has external_id "${rowExt.value}".`,
+                resolvedAccount: resolvedAccountInfo,
+              });
+              continue;
+            }
+            batchExternalIds.add(batchKey);
+          }
 
           // Investment accounts are off-limits to bulk_record_transactions
           // (mirror of record_transaction): all investment activity must flow
@@ -991,11 +1489,13 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
               portfolioHoldingId: rowHoldingId,
               quantity: t.quantity ?? null,
               tradeLinkId: rowTradeLinkId,
+              externalId: rowExt.value,
               source: "mcp_http",
             },
             dek,
           );
           const newTxId = insRow?.id != null ? Number(insRow.id) : null;
+          await rememberPayee(userId, dek, t.payee, catId ?? null);
           if (newTxId != null) {
             committed.push({
               newTransactionId: newTxId,
@@ -1019,6 +1519,7 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
             resolvedCategory: rowCategory,
             resolvedHolding: rowHolding,
             ...(rowTradeLinkId ? { tradeLinkId: rowTradeLinkId } : {}),
+            ...(rowExt.value ? { externalId: rowExt.value } : {}),
             ...(rowWarnings.length ? { warnings: rowWarnings } : {}),
           });
         } catch (e) {
@@ -1026,7 +1527,10 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
         }
       }
 
-      const ok = results.filter(r => r.success).length;
+      // GH #450 — rows skipped for an external id already recorded are
+      // successes (nothing went wrong) but not new rows.
+      const alreadyRecorded = results.filter(r => r.success && r.alreadyRecorded).length;
+      const ok = results.filter(r => r.success).length - alreadyRecorded;
       // Skip cache invalidation on dry-run — no rows touched.
       if (!dryRun && ok > 0) invalidateUserTxCache(userId);
 
@@ -1093,7 +1597,8 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
         data: {
           ...(dryRun ? { dryRun: true } : {}),
           imported: dryRun ? 0 : ok,
-          failed: results.length - ok,
+          failed: results.length - ok - alreadyRecorded,
+          ...(alreadyRecorded ? { alreadyRecorded } : {}),
           ...(dryRun ? { previewed: ok } : {}),
           results,
           possibleDuplicates,
@@ -1164,6 +1669,7 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
     quantity?: number | null;
     enteredAmount?: number;
     enteredCurrency?: string;
+    external_id?: string | null;
   };
   async function opTxUpdate(argsObj: UpdateTxArgs): Promise<ToolResult> {
       const { id, date, amount, payee, category, category_id, note, tags, portfolioHoldingId, portfolioHolding, quantity, enteredAmount, enteredCurrency } = argsObj;
@@ -1174,6 +1680,16 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
          WHERE t.user_id = ${userId} AND t.id = ${id}
       `);
       if (!existing.length) return err(`Transaction #${id} not found`);
+      // GH #450 — refuse an external id another transaction in this account
+      // already has, before anything is written. null or "" clears it.
+      const extPatch = argsObj.external_id === undefined ? undefined : normalizeExternalId(argsObj.external_id);
+      if (extPatch && !extPatch.ok) return err(extPatch.message);
+      if (extPatch?.ok && extPatch.value && existing[0].account_id != null) {
+        const other = await findByExternalId(Number(existing[0].account_id), extPatch.value);
+        if (other && other.id !== id) {
+          return err(`external_id "${extPatch.value}" is already on transaction #${other.id} in the same account. Nothing was changed.`);
+        }
+      }
       // MCP-M1 — stamp the PRE-edit position now, before any UPDATE moves the
       // row's date or account. The post-edit stamp happens after the writes;
       // `LEAST` coalescing in both marker tables makes the pair idempotent.
@@ -1426,6 +1942,7 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
       }
       if (payee !== undefined) {
         const v = dek ? encryptField(dek, payee) : payee;
+        await rememberPayeeIfChanged(userId, dek, id, payee, catId ?? existingCategoryId);
         await db.execute(sql`UPDATE transactions SET payee = ${v}, updated_at = NOW() WHERE id = ${id} AND user_id = ${userId}`);
         fieldsUpdated.push("payee");
       }
@@ -1446,6 +1963,10 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
       if (quantity !== undefined) {
         await db.execute(sql`UPDATE transactions SET quantity = ${quantity}, updated_at = NOW() WHERE id = ${id} AND user_id = ${userId}`);
         fieldsUpdated.push("quantity");
+      }
+      if (extPatch?.ok) {
+        await db.execute(sql`UPDATE transactions SET external_id = ${extPatch.value}, updated_at = NOW() WHERE id = ${id} AND user_id = ${userId}`);
+        fieldsUpdated.push("external_id");
       }
 
       if (!fieldsUpdated.length) return err("No fields to update");
@@ -1521,7 +2042,7 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
           `(total ${plan.ids.length} rows). Re-run with confirm_cascade: true to proceed.`,
         );
       }
-      const outcome = await deleteTransactionsCascade(userId, [id], { plan, executor: db });
+      const outcome = await deleteTransactionsCascade(userId, [id], { plan, executor: db, setAsideAutoBankRows: true });
       if (!outcome.ok) return err(outcome.message);
       const extra = outcome.deletedIds.length > 1
         ? ` (cascaded to ${outcome.deletedIds.length} linked rows: #${outcome.deletedIds.join(", #")})`
@@ -1557,6 +2078,7 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
         enteredCurrency: z.string().optional().describe("ISO code of enteredAmount. Defaults to account currency."),
         tradeLinkId: z.string().optional().describe("Multi-currency trade-pair linker (issue #96). UUID from a previous record call. Single-record incremental binding only."),
         dryRun: z.boolean().optional().describe("Validate + resolve (account/holding/FX/category) WITHOUT writing. Response carries dryRun:true, wouldBeId:null, resolved* fields."),
+        external_id: z.string().max(200).optional().describe("The id another system gave this charge (e.g. a data provider's transaction id). If the account already has a transaction with it, nothing is recorded and that transaction's id comes back with alreadyRecorded:true. Single record."),
         // Bulk fields (used when `transactions[]` is present):
         transactions: z.array(z.object({
           amount: z.number(),
@@ -1574,6 +2096,7 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
           enteredAmount: z.number().optional().describe("User-typed amount in enteredCurrency."),
           enteredCurrency: z.string().optional().describe("ISO code of enteredAmount; defaults to account currency."),
           tradeGroupKey: z.string().optional().describe("Multi-currency trade-pair grouping hint (issue #96). Two rows sharing a key get one minted trade_link_id."),
+          external_id: z.string().max(200).optional().describe("The id another system gave this charge. A row whose account already has it is skipped and reported with alreadyRecorded:true."),
         })).optional().describe("Bulk record — an array of rows (partial-commit; a bad row fails without unwinding the rest)."),
         idempotencyKey: z.string().uuid().optional().describe("Bulk only — UUID v4 minted once per batch; a retry within 72h replays the stored response verbatim."),
       }),
@@ -1592,6 +2115,7 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
         quantity: z.number().nullable().optional().describe("Share count. Positive=acquired, negative=sold, null=clear."),
         enteredAmount: z.number().optional().describe("Update the user-typed amount; server re-derives account-side amount via FX at the row's date."),
         enteredCurrency: z.string().optional().describe("Update the entered currency. Requires enteredAmount."),
+        external_id: z.string().max(200).nullable().optional().describe("Set the id another system gave this charge, or null to clear it. Refused when another transaction in the same account has it."),
       }),
       z.object({
         op: z.literal("delete"),
@@ -1621,6 +2145,8 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
             account: input.account,
             account_id: input.account_id,
             category: input.category,
+            category_id: input.category_id,
+            external_id: input.external_id,
             note: input.note,
             tags: input.tags,
             portfolioHoldingId: input.portfolioHoldingId,
@@ -2101,6 +2627,20 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
       return text({ success: true, data: decrypted });
   }
 
+  // Split rows must add up to their transaction (2026-11-16): reports count a
+  // split transaction through its rows. `amounts` is the set as it would be
+  // after this write; an empty set (no splits) is always fine.
+  async function splitSetRefusal(transactionId: number, amounts: number[]): Promise<string | null> {
+    const parent = await q(db, sql`SELECT amount FROM transactions WHERE id = ${transactionId} AND user_id = ${userId}`);
+    const m = splitMismatch(Number(parent[0]?.amount ?? 0), amounts);
+    return m ? `${splitMismatchMessage(m)} Use op:"replace" to set every split row at once.` : null;
+  }
+
+  async function currentSplitAmounts(transactionId: number): Promise<Array<{ id: number; amount: number }>> {
+    const rows = await q(db, sql`SELECT id, amount FROM transaction_splits WHERE transaction_id = ${transactionId}`);
+    return rows.map((r) => ({ id: Number(r.id), amount: Number(r.amount) }));
+  }
+
   async function opSplitAdd(args: {
     transaction_id: number;
     category_id?: number;
@@ -2113,6 +2653,9 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
       const { transaction_id, category_id, account_id, amount, note, description, tags } = args;
       const owner = await q(db, sql`SELECT id FROM transactions WHERE id = ${transaction_id} AND user_id = ${userId}`);
       if (!owner.length) return err(`Transaction #${transaction_id} not found`);
+      const existing = await currentSplitAmounts(transaction_id);
+      const refusal = await splitSetRefusal(transaction_id, [...existing.map((r) => r.amount), amount]);
+      if (refusal) return err(refusal);
 
       const encNote = dek ? encryptField(dek, note ?? "") : (note ?? "");
       const encDesc = dek ? encryptField(dek, description ?? "") : (description ?? "");
@@ -2139,11 +2682,17 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
       const { split_id, category_id, account_id, amount, note, description, tags } = args;
       // Ownership: split → txn → user
       const owner = await q(db, sql`
-        SELECT s.id FROM transaction_splits s
+        SELECT s.id, s.transaction_id FROM transaction_splits s
         JOIN transactions t ON t.id = s.transaction_id
         WHERE s.id = ${split_id} AND t.user_id = ${userId}
       `);
       if (!owner.length) return err(`Split #${split_id} not found`);
+      if (amount !== undefined) {
+        const txId = Number(owner[0].transaction_id);
+        const next = (await currentSplitAmounts(txId)).map((r) => (r.id === split_id ? amount : r.amount));
+        const refusal = await splitSetRefusal(txId, next);
+        if (refusal) return err(refusal);
+      }
 
       const updates: ReturnType<typeof sql>[] = [];
       if (category_id !== undefined) updates.push(sql`category_id = ${category_id}`);
@@ -2177,13 +2726,19 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
   }): Promise<ToolResult> {
       const { split_id, expected } = args;
       const owner = await q(db, sql`
-        SELECT s.id, s.amount FROM transaction_splits s
+        SELECT s.id, s.amount, s.transaction_id FROM transaction_splits s
         JOIN transactions t ON t.id = s.transaction_id
         WHERE s.id = ${split_id} AND t.user_id = ${userId}
       `);
       if (!owner.length) return err(`Split #${split_id} not found`);
       const mismatch = checkExpectedEcho(expected, { amount: Number(owner[0].amount) }, `split #${split_id}`);
       if (mismatch) return err(mismatch);
+      {
+        const txId = Number(owner[0].transaction_id);
+        const remaining = (await currentSplitAmounts(txId)).filter((r) => r.id !== split_id).map((r) => r.amount);
+        const refusal = await splitSetRefusal(txId, remaining);
+        if (refusal) return err(refusal);
+      }
       await db.execute(sql`DELETE FROM transaction_splits WHERE id = ${split_id}`);
       invalidateUserTxCache(userId);
       return text({ success: true, data: { id: split_id, message: `Split #${split_id} deleted` } });
@@ -2203,11 +2758,8 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
       const { transaction_id, splits } = args;
       const owner = await q(db, sql`SELECT id, amount FROM transactions WHERE id = ${transaction_id} AND user_id = ${userId}`);
       if (!owner.length) return err(`Transaction #${transaction_id} not found`);
-      const parentAmount = Number(owner[0].amount);
-      const sum = splits.reduce((s, x) => s + Number(x.amount), 0);
-      if (Math.abs(sum - parentAmount) > 0.01) {
-        return err(`Splits sum (${sum.toFixed(2)}) must equal parent transaction amount (${parentAmount.toFixed(2)})`);
-      }
+      const sumMismatch = splitMismatch(Number(owner[0].amount), splits.map((x) => Number(x.amount)));
+      if (sumMismatch) return err(splitMismatchMessage(sumMismatch));
 
       // Delete + bulk insert. Not wrapped in a transaction — Drizzle's execute
       // is per-statement here. Risk window is small; if the insert fails the
@@ -2233,7 +2785,7 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
   registerManageTool(
     server,
     "manage_splits",
-    "Manage transaction splits: `op` selects list / add / update / delete / replace. list: all splits for a transaction. add: one split. update: change a split's fields by id. delete: remove a split by id (optional `expected.amount` echo guards a mis-copied id). replace: atomically replace ALL splits on a transaction (must sum to the parent amount ±$0.01).",
+    "Manage transaction splits: `op` selects list / add / update / delete / replace. list: all splits for a transaction. add: one split. update: change a split's fields by id. delete: remove a split by id (optional `expected.amount` echo guards a mis-copied id). replace: atomically replace ALL splits on a transaction. Split rows carry the transaction's sign and must add up to it (±$0.01) after every write, so add/update/delete are refused when they would leave them unbalanced; use replace to set several rows at once. Reports count a split transaction by its split rows' categories.",
     z.discriminatedUnion("op", [
       z.object({
         op: z.literal("list"),
@@ -2921,7 +3473,7 @@ export function registerTransactionsTools(server: McpServer, ctx: PgToolContext)
         // ANY(...)`: no link-sibling cascade, no lot reversal, no dirty
         // markers. `preview_bulk_delete` discloses the expanded set that this
         // will remove.
-        const outcome = await deleteTransactionsCascade(userId, ids, { executor: db });
+        const outcome = await deleteTransactionsCascade(userId, ids, { executor: db, setAsideAutoBankRows: true });
         if (!outcome.ok) return err(outcome.message);
         return text({
           success: true,

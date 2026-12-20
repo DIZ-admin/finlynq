@@ -1,7 +1,16 @@
-# ── Stage 1: Build the application ───────────────────────────────────────────
-# Pin the multi-platform base manifest so the release build cannot silently
-# consume a rebased tag between verification and publication.
-FROM node:22-alpine@sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402 AS builder
+# ── Stage 1: Install dependencies ────────────────────────────────────────────
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS deps
+RUN apk add --no-cache libc6-compat python3 make g++
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+# --ignore-scripts: the `postinstall` hook runs scripts/generate-mcp-tool-catalog.mjs
+# which needs files we haven't COPY'd yet. The builder stage regenerates the
+# catalog via the `prebuild` script before `npm run build` once the source is in.
+RUN npm ci --omit=dev --ignore-scripts
+
+# ── Stage 2: Build the application ───────────────────────────────────────────
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS builder
 RUN apk add --no-cache libc6-compat python3 make g++
 WORKDIR /app
 
@@ -21,8 +30,8 @@ ENV NEXT_BASE_PATH=$NEXT_BASE_PATH
 ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 
-# ── Stage 2: Production image ─────────────────────────────────────────────────
-FROM node:22-alpine@sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402 AS runner
+# ── Stage 3: Production image ─────────────────────────────────────────────────
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS runner
 RUN apk add --no-cache curl netcat-openbsd
 WORKDIR /app
 

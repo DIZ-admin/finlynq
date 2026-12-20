@@ -66,7 +66,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '20'
+          node-version-file: '.nvmrc'
           cache: 'npm'
 
       - name: Install dependencies
@@ -81,6 +81,11 @@ jobs:
         # eslint.config.mjs (the FINLYNQ-112 baseline), so this gates on any
         # NEW error rule today and grows teeth as the backlog is burned down.
         run: npm run lint
+
+      - name: Check translation catalogs
+        # Localization — every messages/<code>.json has en.json's keys and ICU
+        # arguments (docs/localization.md). tests/i18n-catalogs.test.ts too.
+        run: npm run i18n:check
 
       - name: Audit load-bearing invariants
         # FINLYNQ-48 — grep-walk INSERT/UPDATE sites for required helpers.

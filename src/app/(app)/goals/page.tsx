@@ -1,6 +1,8 @@
 "use client";
 
+import { ltrIsolate } from "@/lib/i18n/format-locale";
 import { useEffect, useState, useCallback } from "react";
+import { useTranslations } from "next-intl";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -10,15 +12,16 @@ import { Combobox, type ComboboxItemShape } from "@/components/ui/combobox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Progress } from "@/components/ui/progress";
 import { Badge } from "@/components/ui/badge";
-import { formatCurrency } from "@/lib/currency";
+import { formatCurrency, formatPercent } from "@/lib/currency";
 import { useDisplayCurrency } from "@/components/currency-provider";
 import { useDropdownOrder } from "@/components/dropdown-order-provider";
 import { useActiveCurrencies } from "@/lib/hooks/useActiveCurrencies";
-import { Plus, Trash2, Target, CheckCircle2, TrendingUp, Calendar, Pencil, X } from "lucide-react";
+import { Plus, Trash2, Target, CheckCircle2, TrendingUp, Calendar, Pencil, X, AlertTriangle } from "lucide-react";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { ErrorState } from "@/components/error-state";
 import { PageSkeleton } from "@/components/page-skeleton";
 import { parseSaveError } from "@/lib/save-error";
+import { todayISO } from "@/lib/utils/date";
 
 type Goal = {
   id: number; name: string; type: string; targetAmount: number; currentAmount: number;
@@ -33,8 +36,44 @@ type Goal = {
   // FINLYNQ-123: current-rate conversions into the display currency. The ONLY
   // figures the summary tiles may sum — per-goal amounts stay in `currency`.
   targetAmountDisplay?: number; currentAmountDisplay?: number;
+  // GH #423: 'growth' goals count growth since startDate; startAmount and
+  // balanceNow are the linked balance then and now (goal currency).
+  progressMode?: "balance" | "growth"; startDate?: string | null;
+  startAmount?: number | null; balanceNow?: number;
+  // GH #462: each linked account with how much of it this goal counts.
+  accountLinks?: GoalAccountLink[];
+};
+type GoalAccountLink = {
+  accountId: number;
+  accountName: string;
+  allocationKind: "amount" | "percent" | null;
+  allocationValue: number | null;
+  allocationApplied?: boolean;
+  /** What the link counts toward the goal, goal currency. */
+  countedAmount: number;
+  accountCurrency: string;
+  accountBalance: number;
+  /** Account-wide: what every active goal claims of it (account currency). */
+  claims: {
+    claimed: number;
+    unallocated: number;
+    percentClaimed: number;
+    overAllocated: boolean;
+    goalCount: number;
+  } | null;
 };
 type Account = { id: number; name: string };
+
+/** Per account, from the goals list: what the active goals claim of it. */
+type AccountClaimView = NonNullable<GoalAccountLink["claims"]> & {
+  accountId: number;
+  accountName: string;
+  accountCurrency: string;
+  accountBalance: number;
+};
+
+type AllocationChoice = "whole" | "amount" | "percent";
+type LinkForm = { accountId: number; kind: AllocationChoice; value: string };
 
 type FormState = {
   name: string;
@@ -42,30 +81,71 @@ type FormState = {
   targetAmount: string;
   currency: string;
   deadline: string;
-  accountIds: number[]; // issue #130 — multi-account
+  // issue #130 — multi-account; GH #462 — each link with its allocation.
+  links: LinkForm[];
   priority: string;
   note: string;
+  progressMode: "balance" | "growth";
+  startDate: string;
 };
 
-const goalTypeConfig: Record<string, { label: string; badgeClass: string; borderClass: string }> = {
-  savings: { label: "Savings", badgeClass: "bg-emerald-100 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-900/60", borderClass: "border-l-emerald-500" },
-  debt_payoff: { label: "Debt Payoff", badgeClass: "bg-rose-100 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900/60", borderClass: "border-l-rose-500" },
-  investment: { label: "Investment", badgeClass: "bg-indigo-100 text-indigo-700 border-indigo-200 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-900/60", borderClass: "border-l-indigo-500" },
-  emergency_fund: { label: "Emergency Fund", badgeClass: "bg-amber-100 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-900/60", borderClass: "border-l-amber-500" },
+type GoalsT = ReturnType<typeof useTranslations<"goals">>;
+
+/** "C$1,500.00 of Savings", "30% of Savings", or just "Savings". */
+function linkLabel(t: GoalsT, l: GoalAccountLink, goalCurrency: string): string {
+  const name = l.accountName || `#${l.accountId}`;
+  if (l.allocationKind === "amount" && l.allocationValue != null) {
+    return t("link.amountOf", { amount: formatCurrency(l.allocationValue, goalCurrency), name });
+  }
+  if (l.allocationKind === "percent" && l.allocationValue != null) {
+    return t("link.percentOf", { percent: formatPercent(Number(l.allocationValue.toFixed(2)), { maxDecimals: 3, grouping: true }), name });
+  }
+  return name;
+}
+
+/** One entry per account any goal links, carrying its claim summary. */
+function accountClaimViews(goals: Goal[]): Map<number, AccountClaimView> {
+  const out = new Map<number, AccountClaimView>();
+  for (const g of goals) {
+    for (const l of g.accountLinks ?? []) {
+      if (!l.claims || out.has(l.accountId)) continue;
+      out.set(l.accountId, {
+        ...l.claims,
+        accountId: l.accountId,
+        accountName: l.accountName,
+        accountCurrency: l.accountCurrency,
+        accountBalance: l.accountBalance,
+      });
+    }
+  }
+  return out;
+}
+
+/** "Savings: goals claim $6,000.00 of $5,000.00" (or 130% of it). */
+function overAllocationText(t: GoalsT, c: AccountClaimView): string {
+  const name = c.accountName || `#${c.accountId}`;
+  if (c.percentClaimed > 100 && c.claimed <= Math.max(c.accountBalance, 0) + 0.005) {
+    return t("overAllocation.percent", { name, percent: formatPercent(Number(c.percentClaimed.toFixed(2)), { maxDecimals: 3, grouping: true }) });
+  }
+  return t("overAllocation.amount", {
+    name,
+    claimed: formatCurrency(c.claimed, c.accountCurrency),
+    balance: formatCurrency(Math.max(c.accountBalance, 0), c.accountCurrency),
+  });
+}
+
+const GOAL_TYPES = ["savings", "debt_payoff", "investment", "emergency_fund"] as const;
+type GoalType = (typeof GOAL_TYPES)[number];
+const goalTypeKey = (type: string): GoalType => ((GOAL_TYPES as readonly string[]).includes(type) ? (type as GoalType) : "savings");
+
+/** Badge colours per goal type; each label is `goals.types.<type>`. */
+const goalTypeConfig: Record<string, { badgeClass: string; borderClass: string }> = {
+  savings: { badgeClass: "bg-emerald-100 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-900/60", borderClass: "border-s-emerald-500" },
+  debt_payoff: { badgeClass: "bg-rose-100 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900/60", borderClass: "border-s-rose-500" },
+  investment: { badgeClass: "bg-indigo-100 text-indigo-700 border-indigo-200 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-900/60", borderClass: "border-s-indigo-500" },
+  emergency_fund: { badgeClass: "bg-amber-100 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-900/60", borderClass: "border-s-amber-500" },
 };
 
-// value→label maps for base-ui Select triggers (FINLYNQ-197).
-const GOAL_TYPE_LABELS: Record<string, string> = {
-  savings: "Savings",
-  debt_payoff: "Debt Payoff",
-  investment: "Investment",
-  emergency_fund: "Emergency Fund",
-};
-const GOAL_PRIORITY_LABELS: Record<string, string> = {
-  "1": "High",
-  "2": "Medium",
-  "3": "Low",
-};
 
 function progressColorClass(progress: number): string {
   if (progress < 33) return "[&_[data-slot=progress-indicator]]:bg-rose-500";
@@ -86,9 +166,11 @@ function emptyForm(displayCurrency: string): FormState {
     targetAmount: "",
     currency: displayCurrency,
     deadline: "",
-    accountIds: [],
+    links: [],
     priority: "1",
     note: "",
+    progressMode: "balance",
+    startDate: todayISO(),
   };
 }
 
@@ -99,9 +181,16 @@ function goalToForm(g: Goal, displayCurrency: string): FormState {
     targetAmount: String(g.targetAmount),
     currency: g.currency || displayCurrency,
     deadline: g.deadline ?? "",
-    accountIds: g.accountIds ?? [],
+    links: (g.accountIds ?? []).map((accountId): LinkForm => {
+      const l = (g.accountLinks ?? []).find((x) => x.accountId === accountId);
+      return l?.allocationKind && l.allocationValue != null
+        ? { accountId, kind: l.allocationKind, value: String(l.allocationValue) }
+        : { accountId, kind: "whole", value: "" };
+    }),
     priority: String(g.priority ?? 1),
     note: g.note ?? "",
+    progressMode: g.progressMode === "growth" ? "growth" : "balance",
+    startDate: g.startDate ?? todayISO(),
   };
 }
 
@@ -120,6 +209,7 @@ function GoalEditForm({
   onSave,
   onCancel,
   displayCurrency,
+  claims,
 }: {
   mode: "add" | "edit";
   goalId?: number;
@@ -128,7 +218,19 @@ function GoalEditForm({
   onSave: () => void;
   onCancel: () => void;
   displayCurrency: string;
+  /** GH #462: what the active goals already claim of each account. */
+  claims: Map<number, AccountClaimView>;
 }) {
+  const t = useTranslations("goals");
+  // value→label maps for base-ui Select triggers (FINLYNQ-197).
+  const GOAL_TYPE_LABELS: Record<string, string> = Object.fromEntries(GOAL_TYPES.map((k) => [k, t(`types.${k}`)]));
+  const GOAL_PRIORITY_LABELS: Record<string, string> = { "1": t("priority.high"), "2": t("priority.medium"), "3": t("priority.low") };
+  const PROGRESS_MODE_LABELS: Record<string, string> = { balance: t("form.modeBalance"), growth: t("form.modeGrowth") };
+  const ALLOCATION_LABELS: Record<AllocationChoice, string> = {
+    whole: t("form.allocWhole"),
+    amount: t("form.allocAmount"),
+    percent: t("form.allocPercent"),
+  };
   const [form, setForm] = useState<FormState>(initial);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
@@ -138,8 +240,23 @@ function GoalEditForm({
 
   function validateForm() {
     const e: Record<string, string> = {};
-    if (!form.name.trim()) e.name = "Name is required";
-    if (!form.targetAmount || parseFloat(form.targetAmount) <= 0) e.targetAmount = "Target amount must be greater than 0";
+    if (!form.name.trim()) e.name = t("form.nameRequired");
+    if (!form.targetAmount || parseFloat(form.targetAmount) <= 0) e.targetAmount = t("form.targetPositive");
+    if (form.progressMode === "growth") {
+      if (!form.startDate) e.startDate = t("form.startDateRequired");
+      else if (form.startDate > todayISO()) e.startDate = t("form.startDateFuture");
+      if (form.links.length === 0) e.accounts = t("form.linkRequired");
+    }
+    // GH #462: same rules as the server (lib/goals/allocation.ts).
+    for (const l of form.links) {
+      if (l.kind === "whole") continue;
+      const v = parseFloat(l.value);
+      if (!Number.isFinite(v) || v <= 0) {
+        e[`link-${l.accountId}`] = l.kind === "percent" ? t("form.percentPositive") : t("form.amountPositive");
+      } else if (l.kind === "percent" && v > 100) {
+        e[`link-${l.accountId}`] = t("form.percentMax");
+      }
+    }
     setErrors(e);
     return Object.keys(e).length === 0;
   }
@@ -149,7 +266,7 @@ function GoalEditForm({
   // Account chip selector — pick from the unselected pool, remove via the X
   // on each chip. Single-select Combobox is reused as the picker; the
   // selected ids drive the chip row.
-  const selectedSet = new Set(form.accountIds);
+  const selectedSet = new Set(form.links.map((l) => l.accountId));
   const availableAccounts = accounts.filter((a) => !selectedSet.has(a.id));
 
   function addAccount(idStr: string) {
@@ -157,11 +274,17 @@ function GoalEditForm({
     const id = parseInt(idStr);
     if (Number.isNaN(id)) return;
     if (selectedSet.has(id)) return;
-    setForm({ ...form, accountIds: [...form.accountIds, id] });
+    setForm({ ...form, links: [...form.links, { accountId: id, kind: "whole", value: "" }] });
   }
 
   function removeAccount(id: number) {
-    setForm({ ...form, accountIds: form.accountIds.filter((x) => x !== id) });
+    setForm({ ...form, links: form.links.filter((l) => l.accountId !== id) });
+    setErrors({ ...errors, [`link-${id}`]: "" });
+  }
+
+  function updateLink(id: number, patch: Partial<LinkForm>) {
+    setForm({ ...form, links: form.links.map((l) => (l.accountId === id ? { ...l, ...patch } : l)) });
+    setErrors({ ...errors, [`link-${id}`]: "" });
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -175,9 +298,17 @@ function GoalEditForm({
         targetAmount: parseFloat(form.targetAmount),
         currency: form.currency || displayCurrency,
         deadline: form.deadline || null,
-        accountIds: form.accountIds,
+        // GH #462: links with allocations (the server's accountLinks wins
+        // over accountIds; whole-account links send no kind).
+        accountLinks: form.links.map((l) =>
+          l.kind === "whole"
+            ? { accountId: l.accountId, allocationKind: null, allocationValue: null }
+            : { accountId: l.accountId, allocationKind: l.kind, allocationValue: parseFloat(l.value) },
+        ),
         priority: parseInt(form.priority),
         note: form.note,
+        progressMode: form.progressMode,
+        startDate: form.progressMode === "growth" ? form.startDate : null,
       };
       let res: Response;
       if (mode === "edit" && goalId != null) {
@@ -196,13 +327,13 @@ function GoalEditForm({
       }
       if (!res.ok) {
         // Keep the dialog open with input intact; surface the reason.
-        setErrors({ ...errors, form: await parseSaveError(res, "Failed to save goal") });
+        setErrors({ ...errors, form: await parseSaveError(res, t("form.saveError")) });
         return;
       }
       setErrors({ ...errors, form: "" });
       onSave();
     } catch {
-      setErrors({ ...errors, form: "Network error. Please try again." });
+      setErrors({ ...errors, form: t("form.network") });
     } finally {
       setSubmitting(false);
     }
@@ -211,25 +342,25 @@ function GoalEditForm({
   return (
     <form onSubmit={handleSubmit} className="space-y-3">
       <div>
-        <Label>Goal Name</Label>
-        <Input value={form.name} onChange={(e) => { setForm({ ...form, name: e.target.value }); setErrors({ ...errors, name: "" }); }} placeholder="e.g. Emergency Fund" />
+        <Label>{t("form.name")}</Label>
+        <Input value={form.name} onChange={(e) => { setForm({ ...form, name: e.target.value }); setErrors({ ...errors, name: "" }); }} placeholder={t("form.namePlaceholder")} />
         {errors.name && <p className="text-xs text-destructive mt-1">{errors.name}</p>}
       </div>
       <div className="grid grid-cols-2 gap-3">
         <div>
-          <Label>Type</Label>
+          <Label>{t("form.type")}</Label>
           <Select items={GOAL_TYPE_LABELS} value={form.type} onValueChange={(v) => setForm({ ...form, type: v ?? "savings" })}>
             <SelectTrigger><SelectValue /></SelectTrigger>
             <SelectContent>
-              <SelectItem value="savings">Savings</SelectItem>
-              <SelectItem value="debt_payoff">Debt Payoff</SelectItem>
-              <SelectItem value="investment">Investment</SelectItem>
-              <SelectItem value="emergency_fund">Emergency Fund</SelectItem>
+              <SelectItem value="savings">{t("types.savings")}</SelectItem>
+              <SelectItem value="debt_payoff">{t("types.debt_payoff")}</SelectItem>
+              <SelectItem value="investment">{t("types.investment")}</SelectItem>
+              <SelectItem value="emergency_fund">{t("types.emergency_fund")}</SelectItem>
             </SelectContent>
           </Select>
         </div>
         <div>
-          <Label>Currency</Label>
+          <Label>{t("form.currency")}</Label>
           <Select value={form.currency} onValueChange={(v) => setForm({ ...form, currency: v ?? displayCurrency })}>
             <SelectTrigger><SelectValue /></SelectTrigger>
             <SelectContent>
@@ -241,45 +372,124 @@ function GoalEditForm({
         </div>
       </div>
       <div>
-        <Label>Target Amount</Label>
-        <Input type="number" step="0.01" value={form.targetAmount} onChange={(e) => { setForm({ ...form, targetAmount: e.target.value }); setErrors({ ...errors, targetAmount: "" }); }} />
-        {errors.targetAmount && <p className="text-xs text-destructive mt-1">{errors.targetAmount}</p>}
+        <Label>{t("form.progress")}</Label>
+        <Select
+          items={PROGRESS_MODE_LABELS}
+          value={form.progressMode}
+          onValueChange={(v) => { setForm({ ...form, progressMode: v === "growth" ? "growth" : "balance" }); setErrors({ ...errors, startDate: "", accounts: "" }); }}
+        >
+          <SelectTrigger><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="balance">{t("form.modeBalance")}</SelectItem>
+            <SelectItem value="growth">{t("form.modeGrowth")}</SelectItem>
+          </SelectContent>
+        </Select>
+        <p className="text-xs text-muted-foreground mt-1">
+          {form.progressMode === "growth"
+            ? t("form.modeGrowthHelp")
+            : t("form.modeBalanceHelp")}
+        </p>
+      </div>
+      <div className={form.progressMode === "growth" ? "grid grid-cols-2 gap-3" : ""}>
+        <div>
+          <Label>{form.progressMode === "growth" ? t("form.growBy") : t("form.targetAmount")}</Label>
+          <Input type="number" step="0.01" value={form.targetAmount} onChange={(e) => { setForm({ ...form, targetAmount: e.target.value }); setErrors({ ...errors, targetAmount: "" }); }} />
+          {errors.targetAmount && <p className="text-xs text-destructive mt-1">{errors.targetAmount}</p>}
+        </div>
+        {form.progressMode === "growth" && (
+          <div>
+            <Label>{t("form.startDate")}</Label>
+            <Input type="date" max={todayISO()} value={form.startDate} onChange={(e) => { setForm({ ...form, startDate: e.target.value }); setErrors({ ...errors, startDate: "" }); }} />
+            {errors.startDate && <p className="text-xs text-destructive mt-1">{errors.startDate}</p>}
+          </div>
+        )}
       </div>
       <div className="grid grid-cols-2 gap-3">
         <div>
-          <Label>Deadline</Label>
+          <Label>{t("form.deadline")}</Label>
           <Input type="date" value={form.deadline} onChange={(e) => setForm({ ...form, deadline: e.target.value })} />
         </div>
         <div>
-          <Label>Priority</Label>
+          <Label>{t("form.priority")}</Label>
           <Select items={GOAL_PRIORITY_LABELS} value={form.priority} onValueChange={(v) => setForm({ ...form, priority: v ?? "1" })}>
             <SelectTrigger><SelectValue /></SelectTrigger>
             <SelectContent>
-              <SelectItem value="1">High</SelectItem>
-              <SelectItem value="2">Medium</SelectItem>
-              <SelectItem value="3">Low</SelectItem>
+              <SelectItem value="1">{t("priority.high")}</SelectItem>
+              <SelectItem value="2">{t("priority.medium")}</SelectItem>
+              <SelectItem value="3">{t("priority.low")}</SelectItem>
             </SelectContent>
           </Select>
         </div>
       </div>
       <div>
-        <Label>Linked Accounts</Label>
-        {form.accountIds.length > 0 && (
-          <div className="flex flex-wrap gap-1.5 mb-2">
-            {form.accountIds.map((id) => {
-              const a = accounts.find((x) => x.id === id);
+        <Label>{t("form.linkedAccounts")}</Label>
+        {form.links.length > 0 && (
+          <div className="space-y-2 mb-2">
+            {form.links.map((l) => {
+              const a = accounts.find((x) => x.id === l.accountId);
+              const name = a?.name ?? `#${l.accountId}`;
+              const c = claims.get(l.accountId);
+              const err = errors[`link-${l.accountId}`];
               return (
-                <span key={id} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-muted text-xs font-medium border border-border/60">
-                  {a?.name ?? `#${id}`}
-                  <button
-                    type="button"
-                    aria-label={`Remove ${a?.name ?? `#${id}`}`}
-                    onClick={() => removeAccount(id)}
-                    className="hover:text-destructive"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </span>
+                <div key={l.accountId} className="rounded-md border border-border/60 bg-muted/30 px-2.5 py-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-medium truncate"><bdi>{name}</bdi></span>
+                    <button
+                      type="button"
+                      aria-label={t("form.remove", { name })}
+                      onClick={() => removeAccount(l.accountId)}
+                      className="text-muted-foreground hover:text-destructive shrink-0"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <span className="text-xs text-muted-foreground shrink-0">{t("form.counts")}</span>
+                    <Select
+                      items={ALLOCATION_LABELS}
+                      value={l.kind}
+                      onValueChange={(v) => {
+                        const kind: AllocationChoice = v === "amount" || v === "percent" ? v : "whole";
+                        updateLink(l.accountId, { kind, value: kind === l.kind ? l.value : "" });
+                      }}
+                    >
+                      <SelectTrigger className="h-8 w-[9.5rem]" aria-label={t("form.howMuch", { name })}><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="whole">{t("form.allocWhole")}</SelectItem>
+                        <SelectItem value="amount">{t("form.allocAmount")}</SelectItem>
+                        <SelectItem value="percent">{t("form.allocPercent")}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    {l.kind !== "whole" && (
+                      <div className="flex items-center gap-1 min-w-0 flex-1">
+                        <Input
+                          type="number"
+                          step={l.kind === "percent" ? "1" : "0.01"}
+                          min="0"
+                          max={l.kind === "percent" ? "100" : undefined}
+                          className="h-8 min-w-0"
+                          aria-label={l.kind === "percent" ? t("form.percentOf", { name }) : t("form.amountOf", { name })}
+                          value={l.value}
+                          onChange={(e) => updateLink(l.accountId, { value: e.target.value })}
+                        />
+                        <span className="text-xs text-muted-foreground shrink-0">
+                          {l.kind === "percent" ? "%" : form.currency || displayCurrency}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                  {err && <p className="text-xs text-destructive mt-1">{err}</p>}
+                  {c && (
+                    <p className={`text-xs mt-1 ${c.overAllocated ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"}`}>
+                      {c.overAllocated
+                        ? t("form.overAllocatedGoals", { text: overAllocationText(t, c), count: c.goalCount })
+                        : t("form.balanceUnallocated", {
+                            balance: formatCurrency(c.accountBalance, c.accountCurrency),
+                            unallocated: formatCurrency(Math.max(c.unallocated, 0), c.accountCurrency),
+                          })}
+                    </p>
+                  )}
+                </div>
               );
             })}
           </div>
@@ -292,28 +502,32 @@ function GoalEditForm({
             (a) => Number(a.value),
             (a, z) => (a.label ?? "").localeCompare(z.label ?? ""),
           )}
-          placeholder={form.accountIds.length === 0 ? "Add an account…" : "Add another…"}
-          searchPlaceholder="Search accounts…"
-          emptyMessage="No matches"
+          placeholder={form.links.length === 0 ? t("form.addAccount") : t("form.addAnother")}
+          searchPlaceholder={t("form.searchAccounts")}
+          emptyMessage={t("form.noMatches")}
           className="w-full"
         />
+        {errors.accounts && <p className="text-xs text-destructive mt-1">{errors.accounts}</p>}
         <p className="text-xs text-muted-foreground mt-1">
-          Goal progress sums transactions across every linked account. Leave empty for manual tracking.
+          {form.progressMode === "growth"
+            ? t("form.accountsHelpGrowth")
+            : t("form.accountsHelpBalance")}
+          {form.links.length > 0 && ` ${t("form.accountsHelpShared")}`}
         </p>
       </div>
       <div>
-        <Label>Note</Label>
+        <Label>{t("form.note")}</Label>
         <Input value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} />
       </div>
       {errors.form && <p className="text-sm text-destructive">{errors.form}</p>}
       <div className="flex gap-2">
         {mode === "edit" && (
           <Button type="button" variant="outline" className="flex-1" onClick={onCancel} disabled={submitting}>
-            Cancel
+            {t("form.cancel")}
           </Button>
         )}
         <Button type="submit" className="flex-1" disabled={!isFormValid || submitting}>
-          {submitting ? "Saving…" : mode === "edit" ? "Save Changes" : "Create Goal"}
+          {submitting ? t("form.saving") : mode === "edit" ? t("form.saveChanges") : t("form.create")}
         </Button>
       </div>
     </form>
@@ -321,6 +535,7 @@ function GoalEditForm({
 }
 
 export default function GoalsPage() {
+  const t = useTranslations("goals");
   const { displayCurrency } = useDisplayCurrency();
   const [goals, setGoals] = useState<Goal[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -331,6 +546,10 @@ export default function GoalsPage() {
   const [seedForm, setSeedForm] = useState<FormState>(emptyForm(displayCurrency));
   const [deleteId, setDeleteId] = useState<number | null>(null);
   const [deleting, setDeleting] = useState(false);
+  // Completing a goal asks first (GH #470): the checkmark sits next to Edit.
+  const [completeId, setCompleteId] = useState<number | null>(null);
+  const [completing, setCompleting] = useState(false);
+  const [completeError, setCompleteError] = useState("");
 
   const load = useCallback(() => {
     setLoadError(false);
@@ -349,8 +568,28 @@ export default function GoalsPage() {
   }, [load]);
 
   async function toggleStatus(goal: Goal) {
-    await fetch("/api/goals", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: goal.id, status: goal.status === "active" ? "completed" : "active" }) });
+    const res = await fetch("/api/goals", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: goal.id, status: goal.status === "active" ? "completed" : "active" }) });
     load();
+    return res;
+  }
+
+  async function handleComplete() {
+    const goal = goals.find((g) => g.id === completeId);
+    if (!goal) return;
+    setCompleting(true);
+    setCompleteError("");
+    try {
+      const res = await toggleStatus(goal);
+      if (!res.ok) {
+        setCompleteError(await parseSaveError(res, t("complete.error")));
+        return;
+      }
+      setCompleteId(null);
+    } catch {
+      setCompleteError(t("complete.unreachable"));
+    } finally {
+      setCompleting(false);
+    }
   }
 
   async function handleDelete() {
@@ -366,6 +605,7 @@ export default function GoalsPage() {
   }
 
   const deletingGoal = goals.find((g) => g.id === deleteId) ?? null;
+  const completingGoal = goals.find((g) => g.id === completeId) ?? null;
 
   const active = goals.filter((g) => g.status === "active");
   const completed = goals.filter((g) => g.status === "completed");
@@ -374,26 +614,31 @@ export default function GoalsPage() {
   const totalTarget = active.reduce((s, g) => s + (g.targetAmountDisplay ?? g.targetAmount), 0);
   const totalCurrent = active.reduce((s, g) => s + (g.currentAmountDisplay ?? g.currentAmount), 0);
   const hasForeignGoal = active.some((g) => g.currency && g.currency !== displayCurrency);
+  // GH #462: per account, what the active goals claim of it; warn when more
+  // than it holds (a warning only: a balance can drop below the claims).
+  const claims = accountClaimViews(goals);
+  const overAllocated = [...claims.values()].filter((c) => c.overAllocated);
 
   if (loading) return <PageSkeleton variant="cards" rows={3} />;
-  if (loadError) return <ErrorState title="Couldn't load goals" message="We couldn't load your goals. Please try again." onRetry={() => { setLoading(true); load(); }} />;
+  if (loadError) return <ErrorState title={t("loadErrorTitle")} message={t("loadErrorMessage")} onRetry={() => { setLoading(true); load(); }} />;
 
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-2xl font-bold">Financial Goals</h1>
-          <p className="text-sm text-muted-foreground mt-1">Track your savings targets and measure progress over time</p>
+          <h1 className="text-2xl font-bold">{t("title")}</h1>
+          <p className="text-sm text-muted-foreground mt-1">{t("subtitle")}</p>
         </div>
         <Dialog open={addOpen} onOpenChange={(o) => { setAddOpen(o); if (!o) setSeedForm(emptyForm(displayCurrency)); }}>
-          <DialogTrigger render={<Button />}><Plus className="h-4 w-4 mr-1" /> Add Goal</DialogTrigger>
-          <DialogContent>
-            <DialogHeader><DialogTitle>New Financial Goal</DialogTitle></DialogHeader>
+          <DialogTrigger render={<Button />}><Plus className="h-4 w-4 me-1" /> {t("add")}</DialogTrigger>
+          <DialogContent className="sm:max-w-lg">
+            <DialogHeader><DialogTitle>{t("newTitle")}</DialogTitle></DialogHeader>
             <GoalEditForm
               mode="add"
               initial={seedForm}
               accounts={accounts}
               displayCurrency={displayCurrency}
+              claims={claims}
               onSave={() => { setAddOpen(false); setSeedForm(emptyForm(displayCurrency)); load(); }}
               onCancel={() => { setAddOpen(false); setSeedForm(emptyForm(displayCurrency)); }}
             />
@@ -403,8 +648,8 @@ export default function GoalsPage() {
 
       {/* Edit dialog — issue #130 */}
       <Dialog open={editGoal !== null} onOpenChange={(o) => { if (!o) setEditGoal(null); }}>
-        <DialogContent>
-          <DialogHeader><DialogTitle>Edit Goal</DialogTitle></DialogHeader>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader><DialogTitle>{t("editTitle")}</DialogTitle></DialogHeader>
           {editGoal && (
             <GoalEditForm
               mode="edit"
@@ -412,6 +657,7 @@ export default function GoalsPage() {
               initial={goalToForm(editGoal, displayCurrency)}
               accounts={accounts}
               displayCurrency={displayCurrency}
+              claims={claims}
               onSave={() => { setEditGoal(null); load(); }}
               onCancel={() => setEditGoal(null)}
             />
@@ -428,9 +674,9 @@ export default function GoalsPage() {
                 <Target className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
               </div>
               <div>
-                <p className="text-sm text-muted-foreground">Total Target</p>
+                <p className="text-sm text-muted-foreground">{t("stats.totalTarget")}</p>
                 <p className="text-2xl font-bold">{formatCurrency(totalTarget, displayCurrency)}</p>
-                {hasForeignGoal && <p className="text-xs text-muted-foreground mt-1">converted at today&apos;s rates</p>}
+                {hasForeignGoal && <p className="text-xs text-muted-foreground mt-1">{t("stats.convertedNote")}</p>}
               </div>
             </CardContent>
           </Card>
@@ -440,9 +686,9 @@ export default function GoalsPage() {
                 <TrendingUp className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
               </div>
               <div>
-                <p className="text-sm text-muted-foreground">Current Progress</p>
+                <p className="text-sm text-muted-foreground">{t("stats.currentProgress")}</p>
                 <p className="text-2xl font-bold text-emerald-600">{formatCurrency(totalCurrent, displayCurrency)}</p>
-                {hasForeignGoal && <p className="text-xs text-muted-foreground mt-1">converted at today&apos;s rates</p>}
+                {hasForeignGoal && <p className="text-xs text-muted-foreground mt-1">{t("stats.convertedNote")}</p>}
               </div>
             </CardContent>
           </Card>
@@ -452,11 +698,31 @@ export default function GoalsPage() {
                 <CheckCircle2 className="h-5 w-5 text-violet-600 dark:text-violet-400" />
               </div>
               <div>
-                <p className="text-sm text-muted-foreground">Completed</p>
+                <p className="text-sm text-muted-foreground">{t("stats.completed")}</p>
                 <p className="text-2xl font-bold">{completed.length} <span className="text-base font-normal text-muted-foreground">/ {goals.length}</span></p>
               </div>
             </CardContent>
           </Card>
+        </div>
+      )}
+
+      {/* GH #462: over-allocated accounts */}
+      {overAllocated.length > 0 && (
+        <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
+            <div className="space-y-1">
+              <p className="font-medium">{t("overAllocation.title")}</p>
+              <ul className="space-y-0.5">
+                {overAllocated.map((c) => (
+                  <li key={c.accountId}>{overAllocationText(t, c)}</li>
+                ))}
+              </ul>
+              <p className="text-xs opacity-80">
+                {t("overAllocation.help")}
+              </p>
+            </div>
+          </div>
         </div>
       )}
 
@@ -467,16 +733,16 @@ export default function GoalsPage() {
             <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-indigo-100 dark:bg-indigo-950/60 mb-4">
               <Target className="h-8 w-8 text-indigo-600 dark:text-indigo-400" />
             </div>
-            <h3 className="text-lg font-semibold mb-2">Set your first financial goal</h3>
+            <h3 className="text-lg font-semibold mb-2">{t("empty.title")}</h3>
             <p className="text-sm text-muted-foreground max-w-sm mb-6">
-              Goals help you stay focused and measure real progress. Start with an emergency fund, debt payoff target, or a savings milestone.
+              {t("empty.body")}
             </p>
             <div className="flex flex-wrap gap-2 justify-center">
               {[
-                { label: "Emergency Fund", type: "emergency_fund" },
-                { label: "Pay off debt", type: "debt_payoff" },
-                { label: "Save for vacation", type: "savings" },
-                { label: "Build investments", type: "investment" },
+                { label: t("empty.emergencyFund"), type: "emergency_fund" },
+                { label: t("empty.payOffDebt"), type: "debt_payoff" },
+                { label: t("empty.vacation"), type: "savings" },
+                { label: t("empty.investments"), type: "investment" },
               ].map(({ label, type }) => (
                 <button
                   key={label}
@@ -496,8 +762,8 @@ export default function GoalsPage() {
         <Card>
           <CardContent className="py-10 flex flex-col items-center text-center">
             <CheckCircle2 className="h-10 w-10 text-emerald-500 mb-3" />
-            <h3 className="text-base font-semibold mb-1">All goals completed!</h3>
-            <p className="text-sm text-muted-foreground">Add a new goal to keep building momentum.</p>
+            <h3 className="text-base font-semibold mb-1">{t("allCompleted.title")}</h3>
+            <p className="text-sm text-muted-foreground">{t("allCompleted.body")}</p>
           </CardContent>
         </Card>
       )}
@@ -506,22 +772,39 @@ export default function GoalsPage() {
       {active.map((g) => {
         const config = goalTypeConfig[g.type] ?? goalTypeConfig.savings;
         return (
-          <Card key={g.id} className={`border-l-4 ${config.borderClass}`}>
+          <Card key={g.id} className={`border-s-4 ${config.borderClass}`}>
             <CardContent className="pt-6">
               <div className="flex items-start justify-between mb-3">
                 <div className="flex items-center gap-2">
                   <Target className="h-5 w-5 text-primary" />
                   <div>
-                    <h3 className="font-semibold">{g.name}</h3>
+                    <h3 className="font-semibold"><bdi>{g.name}</bdi></h3>
                     <div className="flex flex-wrap gap-2 mt-1">
-                      <Badge className={config.badgeClass}>{config.label}</Badge>
+                      <Badge className={config.badgeClass}>{t(`types.${goalTypeKey(g.type)}`)}</Badge>
+                      {g.progressMode === "growth" && g.startDate && (
+                        <Badge variant="outline" className="gap-1">
+                          <TrendingUp className="h-3 w-3" />
+                          {t("card.growthSince", { date: ltrIsolate(String(g.startDate ?? "")) })}
+                        </Badge>
+                      )}
                       {g.currency && g.currency !== displayCurrency && (
                         <Badge variant="outline" className="font-mono text-xs">{g.currency}</Badge>
                       )}
-                      {/* Issue #130 — render every linked account as its own chip. */}
-                      {(g.accounts ?? []).filter((n) => n).map((name, i) => (
-                        <Badge key={`${g.accountIds[i] ?? i}`} variant="secondary">{name}</Badge>
-                      ))}
+                      {/* Issue #130 — every linked account as its own chip; GH #462 — with its allocation. */}
+                      {g.accountLinks
+                        ? g.accountLinks.map((l) => (
+                            <Badge
+                              key={l.accountId}
+                              variant="secondary"
+                              className={l.claims?.overAllocated ? "ring-1 ring-amber-400 dark:ring-amber-700" : undefined}
+                              title={l.claims?.overAllocated ? t("card.overAllocatedTitle") : undefined}
+                            >
+                              <bdi>{linkLabel(t, l, g.currency || displayCurrency)}</bdi>
+                            </Badge>
+                          ))
+                        : (g.accounts ?? []).filter((n) => n).map((name, i) => (
+                            <Badge key={`${g.accountIds[i] ?? i}`} variant="secondary"><bdi>{name}</bdi></Badge>
+                          ))}
                       {g.deadline && (
                         <Badge variant="outline" className="gap-1">
                           <Calendar className="h-3 w-3" />
@@ -532,28 +815,41 @@ export default function GoalsPage() {
                   </div>
                 </div>
                 <div className="flex gap-1">
-                  <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setEditGoal(g)} title="Edit" aria-label={`Edit goal ${g.name}`}>
+                  <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setEditGoal(g)} title={t("card.edit")} aria-label={t("card.editAria", { name: g.name })}>
                     <Pencil className="h-4 w-4" />
                   </Button>
-                  <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => toggleStatus(g)} title="Mark complete" aria-label={`Mark goal ${g.name} complete`}>
+                  <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => { setCompleteError(""); setCompleteId(g.id); }} title={t("card.markComplete")} aria-label={t("card.markCompleteAria", { name: g.name })}>
                     <CheckCircle2 className="h-4 w-4" />
                   </Button>
-                  <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive" onClick={() => setDeleteId(g.id)} title="Delete" aria-label={`Delete goal ${g.name}`}>
+                  <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive" onClick={() => setDeleteId(g.id)} title={t("card.delete")} aria-label={t("card.deleteAria", { name: g.name })}>
                     <Trash2 className="h-4 w-4" />
                   </Button>
                 </div>
               </div>
               <div className="space-y-2">
                 <div className="flex justify-between text-sm">
-                  <span>{formatCurrency(g.currentAmount, g.currency || displayCurrency)} of {formatCurrency(g.targetAmount, g.currency || displayCurrency)}</span>
-                  <span className={`font-bold ${progressTextClass(g.progress)}`}>{g.progress}%</span>
+                  <span>
+                    {t(g.progressMode === "growth" ? "card.grewOf" : "card.amountOf", {
+                      current: formatCurrency(g.currentAmount, g.currency || displayCurrency),
+                      target: formatCurrency(g.targetAmount, g.currency || displayCurrency),
+                    })}
+                  </span>
+                  <span className={`font-bold ${progressTextClass(g.progress)}`}>{formatPercent(g.progress)}</span>
                 </div>
                 <Progress value={g.progress} className={`h-3 ${progressColorClass(g.progress)}`} />
+                {g.progressMode === "growth" && g.startAmount != null && (
+                  <p className="text-xs text-muted-foreground">
+                    {t("card.linkedBalance", {
+                      start: formatCurrency(g.startAmount, g.currency || displayCurrency),
+                      now: formatCurrency(g.balanceNow ?? 0, g.currency || displayCurrency),
+                    })}
+                  </p>
+                )}
                 <div className="flex justify-between text-xs text-muted-foreground">
-                  <span>Remaining: <span className="font-medium text-foreground">{formatCurrency(g.remaining, g.currency || displayCurrency)}</span></span>
+                  <span>{t.rich("card.remaining", { amount: formatCurrency(g.remaining, g.currency || displayCurrency), b: (c) => <span className="font-medium text-foreground">{c}</span> })}</span>
                   {g.monthlyNeeded > 0 && (
                     <span className="inline-flex items-center rounded-md bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:ring-indigo-900/60">
-                      {formatCurrency(g.monthlyNeeded, g.currency || displayCurrency)}/mo needed
+                      {t("card.monthlyNeeded", { amount: formatCurrency(g.monthlyNeeded, g.currency || displayCurrency) })}
                     </span>
                   )}
                 </div>
@@ -568,26 +864,26 @@ export default function GoalsPage() {
         <div className="space-y-3">
           <h2 className="text-lg font-semibold text-muted-foreground flex items-center gap-2">
             <CheckCircle2 className="h-5 w-5 text-emerald-500" />
-            Completed Goals
+            {t("completedTitle")}
           </h2>
           {completed.map((g) => (
-            <Card key={g.id} className="border-l-4 border-l-emerald-400 bg-emerald-50/30 dark:bg-emerald-950/20">
+            <Card key={g.id} className="border-s-4 border-s-emerald-400 bg-emerald-50/30 dark:bg-emerald-950/20">
               <CardContent className="py-3 flex items-center justify-between">
                 <div className="flex items-center gap-3">
                   <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   <div>
-                    <span className="line-through text-muted-foreground">{g.name}</span>
-                    <Badge className="ml-2 bg-emerald-100 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-900/60">{formatCurrency(g.targetAmount, g.currency || displayCurrency)}</Badge>
+                    <span className="line-through text-muted-foreground"><bdi>{g.name}</bdi></span>
+                    <Badge className="ms-2 bg-emerald-100 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-900/60">{formatCurrency(g.targetAmount, g.currency || displayCurrency)}</Badge>
                   </div>
                 </div>
                 <div className="flex gap-1">
-                  <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setEditGoal(g)} title="Edit" aria-label={`Edit goal ${g.name}`}>
+                  <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setEditGoal(g)} title={t("card.edit")} aria-label={t("card.editAria", { name: g.name })}>
                     <Pencil className="h-3 w-3" />
                   </Button>
-                  <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => toggleStatus(g)} title="Reactivate" aria-label={`Reactivate goal ${g.name}`}>
+                  <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => toggleStatus(g)} title={t("card.reactivate")} aria-label={t("card.reactivateAria", { name: g.name })}>
                     <Target className="h-3 w-3" />
                   </Button>
-                  <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={() => setDeleteId(g.id)} title="Delete" aria-label={`Delete goal ${g.name}`}>
+                  <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={() => setDeleteId(g.id)} title={t("card.delete")} aria-label={t("card.deleteAria", { name: g.name })}>
                     <Trash2 className="h-3 w-3" />
                   </Button>
                 </div>
@@ -600,11 +896,41 @@ export default function GoalsPage() {
       <ConfirmDialog
         open={deleteId !== null}
         onOpenChange={(open) => { if (!open) setDeleteId(null); }}
-        title="Delete goal"
-        description={<>Are you sure you want to delete <strong>{deletingGoal?.name ?? "this goal"}</strong>? This cannot be undone.</>}
-        confirmLabel="Delete goal"
+        title={t("delete.title")}
+        description={t.rich("delete.body", { name: deletingGoal?.name ?? t("delete.thisGoal"), strong: (c) => <strong><bdi>{c}</bdi></strong> })}
+        confirmLabel={t("delete.title")}
         busy={deleting}
         onConfirm={handleDelete}
+      />
+
+      <ConfirmDialog
+        open={completeId !== null}
+        onOpenChange={(open) => { if (!open) { setCompleteId(null); setCompleteError(""); } }}
+        tone="default"
+        title={t("complete.title")}
+        description={
+          completingGoal ? (
+            <div className="space-y-2">
+              <p>
+                {t.rich("complete.body", { name: completingGoal.name, strong: (c) => <strong><bdi>{c}</bdi></strong> })}
+              </p>
+              {completingGoal.progress < 100 && (
+                <p className="text-amber-700 dark:text-amber-400">
+                  {t("complete.short", {
+                    progress: formatPercent(completingGoal.progress, { maxDecimals: 3, grouping: true }),
+                    current: formatCurrency(completingGoal.currentAmount, completingGoal.currency || displayCurrency),
+                    target: formatCurrency(completingGoal.targetAmount, completingGoal.currency || displayCurrency),
+                  })}
+                </p>
+              )}
+              {completeError && <p className="text-destructive">{completeError}</p>}
+            </div>
+          ) : null
+        }
+        confirmLabel={t("complete.confirm")}
+        busy={completing}
+        busyLabel={t("complete.saving")}
+        onConfirm={handleComplete}
       />
     </div>
   );

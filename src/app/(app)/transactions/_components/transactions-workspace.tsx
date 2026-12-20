@@ -1,45 +1,61 @@
 "use client";
 
+import { ltrIsolate, flowArrow } from "@/lib/i18n/format-locale";
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
+import { NO_CATEGORY_FILTER_LABEL, NO_CATEGORY_FILTER_VALUE } from "@/lib/transactions/category-filter";
 import { useSearchParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { TagInput } from "@/components/ui/tag-input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Combobox, type ComboboxItemShape } from "@/components/ui/combobox";
 import { useDropdownOrder } from "@/components/dropdown-order-provider";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { OnboardingTips } from "@/components/onboarding-tips";
 import { Badge } from "@/components/ui/badge";
-import { Plus, SlidersHorizontal, ChevronDown, Receipt, Search, X, AlertTriangle, ArrowRightLeft, Columns3, TrendingUp, Download, List, CalendarDays } from "lucide-react";
+import { Plus, SlidersHorizontal, ChevronDown, Receipt, Search, X, AlertTriangle, ArrowRightLeft, Columns3, TrendingUp, Download, List, CalendarDays, Rows3, Inbox, CheckCheck } from "lucide-react";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { periodRange, shiftAnchor, type CalendarMode } from "@/lib/transactions/calendar";
 import { Pagination } from "@/components/ui/pagination";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuGroup, DropdownMenuLabel, DropdownMenuCheckboxItem, DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu";
 import { SplitDialog } from "./split-dialog";
 import { TransactionDialog, type TransactionDialogInitialState, type DialogLinkedSibling } from "@/components/transactions/transaction-dialog";
+import { loadEditTarget } from "@/lib/transactions/edit-target";
+import { amountInputValue } from "@/lib/currency";
 import { formatAccountLabel } from "@/lib/account-label";
-import { type TransactionSource, labelForSource } from "@/lib/tx-source";
+import { type TransactionSource } from "@/lib/tx-source";
 import {
-  COLUMN_LABELS as SHARED_COLUMN_LABELS,
   TOGGLEABLE_COLUMN_IDS as SHARED_TOGGLEABLE_COLUMN_IDS,
   type ColumnId as SharedColumnId,
 } from "@/lib/transactions/columns";
 import type {
   Transaction,
   LinkedSibling,
+  ColFilterShape,
+  SortPref,
 } from "../_types";
-import { useLookups, useTxColumnPrefs, useTxSortPref, useTxFilterPrefs } from "../_hooks/use-tx-prefs";
+import { useLookups, useTxColumnPrefs, useTxSortPref, useTxFilterPrefs, mergeColPrefs } from "../_hooks/use-tx-prefs";
+import { SavedViewsMenu, type SavedViewDateChoice } from "@/components/saved-views/saved-views-menu";
+import {
+  rangeForDates,
+  resolveSavedDateRange,
+  type TransactionsViewConfig,
+} from "@/lib/saved-views/config";
 import { useTransactions } from "../_hooks/use-transactions";
+import { useReviewInbox, refreshReviewCount } from "../_hooks/use-review-inbox";
 import { TransactionTable } from "./transaction-table";
 import { TransactionsCalendar, describeCalendarSelection, refreshTransactionsCalendar } from "./transactions-calendar";
+import { TransactionsByDay } from "./transactions-by-day";
+import { byDaySort } from "@/lib/transactions/by-day";
 import { buildTransactionQuery } from "@/lib/transactions/build-query";
 import { buildTxDrillUrl } from "@/lib/transactions/drill-url";
 import { exportCsv, type CsvColumn } from "@/lib/csv-export";
 import { localDateISO, todayISO } from "@/lib/utils/date";
 import { LotReallocationNotice } from "@/components/portfolio/lot-reallocation-notice";
 import type { LotReallocationPreview } from "@/lib/portfolio/lots/types";
+import { useTranslations } from "next-intl";
 
 /**
  * TransactionsWorkspace — the full transactions surface (filters, per-column
@@ -70,12 +86,28 @@ export interface TransactionsWorkspaceProps {
   onDataChange?: () => void;
 }
 
+/** URL parameters that mean "the page was opened with filters": with any of
+ *  them, the default saved view does not open (GH #427). */
+const SAVED_VIEW_URL_KEYS = [
+  "id",
+  "startDate",
+  "endDate",
+  "accountId",
+  "categoryId",
+  "search",
+  "portfolioHolding",
+  "tag",
+  "view",
+  "savedView",
+] as const;
+
 export function TransactionsWorkspace({
   lockedAccountId,
   showHeader = true,
   onDataChange,
 }: TransactionsWorkspaceProps = {}) {
   const locked = lockedAccountId != null;
+  const tr = useTranslations("transactions");
   const urlParams = useSearchParams();
   const router = useRouter();
   // Lookups (accounts / categories / holdings) — extracted to useLookups
@@ -111,8 +143,20 @@ export function TransactionsWorkspace({
   });
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // GH #427 saved views: read the URL the page OPENED with, once. A
+  // `?savedView=<id>` link opens that view; with no filter in the URL at all,
+  // the user's default view opens (a drill-through link always wins).
+  const [openedWith] = useState(() => {
+    const raw = urlParams.get("savedView");
+    const id = raw ? Number(raw) : NaN;
+    return {
+      savedViewId: Number.isInteger(id) && id > 0 ? id : null,
+      hadFilters: SAVED_VIEW_URL_KEYS.some((k) => urlParams.has(k)),
+    };
+  });
+
   type ColumnId = SharedColumnId;
-  const COLUMN_LABELS = SHARED_COLUMN_LABELS;
+  const colLabel = (id: ColumnId) => tr(`columns.${id}`);
   const TOGGLEABLE_COLUMNS = new Set<ColumnId>(SHARED_TOGGLEABLE_COLUMN_IDS);
 
   // Pagination index lives at the page level (as it did pre-refactor) so the
@@ -125,9 +169,14 @@ export function TransactionsWorkspace({
   // range: the list shows the selected day, or the whole month when no day is
   // selected, layered over every other filter via `listFilters` — `filters`
   // itself (and so the URL-driven state) is left untouched.
-  const [view, setView] = useState<"list" | "calendar">(() =>
-    !locked && urlParams.get("view") === "calendar" ? "calendar" : "list",
-  );
+  // GH #465 adds a third view, "By day" (`?view=day`): the list's own rows
+  // and paging, grouped under one header per day with that day's totals.
+  // GH #474 adds "New" (`?view=new`): rows that arrived by sync or import and
+  // haven't been reviewed, newest arrival first. Not on the account embed.
+  const [view, setView] = useState<"list" | "calendar" | "day" | "new">(() => {
+    const v = locked ? null : urlParams.get("view");
+    return v === "calendar" || v === "day" || v === "new" ? v : "list";
+  });
   // Week / month / year (in-app feedback asked for all three); `calAnchor` is
   // any date inside the visible period, `calDay` the selected day if any.
   const [calMode, setCalMode] = useState<CalendarMode>("month");
@@ -186,7 +235,10 @@ export function TransactionsWorkspace({
       tag: urlParams.get("tag") ?? "",
     });
     setSearchInput(urlParams.get("search") ?? "");
-    setPage(0);
+    // GH #512 — `?page=` (0-based) is only set by a "come back" link
+    // (`currentListUrl`); drill-through links never carry it.
+    const pageParam = Number(urlParams.get("page"));
+    setPage(Number.isInteger(pageParam) && pageParam > 0 ? pageParam : 0);
   }, [urlParams, locked]);
 
   // Per-user table column layout (visibility + order), header sort, and
@@ -194,20 +246,88 @@ export function TransactionsWorkspace({
   // hook owns the same load-on-mount + debounced-PUT-on-change effects + the
   // legacy localStorage migration. `cycleSort` / `setColFilter` reset the page
   // to 0 via the onChange callback (verbatim with the old inline setPage(0)).
-  const { columnPrefs, setColumnPrefs, resetColPrefs } = useTxColumnPrefs();
-  const { sortPref, setSortPref, cycleSort } = useTxSortPref(() => setPage(0));
-  const { colFilters, setColFilters, findColFilter, setColFilter } = useTxFilterPrefs(() => setPage(0));
+  const { columnPrefs, setColumnPrefs, resetColPrefs, loaded: colPrefsLoaded } = useTxColumnPrefs();
+  const { sortPref, setSortPref, cycleSort, loaded: sortLoaded } = useTxSortPref(() => setPage(0));
+  const { colFilters, setColFilters, findColFilter, setColFilter, loaded: colFiltersLoaded } = useTxFilterPrefs(() => setPage(0));
+
+  // GH #427 saved views: everything on screen as a config, and back. Dates
+  // follow the Save dialog's choice; "keep" (Save changes) keeps a preset
+  // while the dates shown still match it.
+  function buildTxViewConfig({
+    previous,
+    dateChoice,
+  }: {
+    previous: TransactionsViewConfig | null;
+    dateChoice: SavedViewDateChoice;
+  }): TransactionsViewConfig {
+    const date =
+      dateChoice === "none"
+        ? ({ kind: "custom" } as const)
+        : dateChoice === "shown" || dateChoice === "keep"
+          ? rangeForDates(filters.startDate, filters.endDate, dateChoice === "keep" ? previous?.date : null)
+          : ({ kind: "preset", preset: dateChoice } as const);
+    return {
+      date,
+      accountId: filters.accountId,
+      categoryId: filters.categoryId,
+      search: filters.search,
+      portfolioHolding: filters.portfolioHolding,
+      tag: filters.tag,
+      sort: sortPref,
+      colFilters,
+      columns: columnPrefs,
+      // The New review list isn't a saved-view layout; it saves as List.
+      view: view === "new" ? "list" : view,
+      calMode,
+    };
+  }
+
+  function applyTxViewConfig(c: TransactionsViewConfig) {
+    const { start, end } = resolveSavedDateRange(c.date);
+    setFilters({
+      id: "",
+      startDate: start,
+      endDate: end,
+      accountId: c.accountId,
+      categoryId: c.categoryId,
+      search: c.search,
+      portfolioHolding: c.portfolioHolding,
+      tag: c.tag,
+    });
+    setSearchInput(c.search);
+    setSortPref(c.sort);
+    setColFilters(c.colFilters as ColFilterShape[]);
+    if (c.columns) setColumnPrefs(mergeColPrefs(c.columns));
+    setView(c.view);
+    setCalMode(c.calMode);
+    setCalDay(null);
+    setPage(0);
+  }
 
   // Main list (txns / total / loading) + loadTxns — extracted to
   // useTransactions (FINLYNQ-111 Phase 2). Same deps, fetch URL, {data,total}
   // unwrap, and driving effect; `page` is owned by the page-level state above.
-  const { txns, total, loading, limit, loadTxns } = useTransactions(
+  // The By day view needs rows in date order: a non-date column sort is set
+  // aside there (and the view says so); a date sort is kept either way.
+  const dayView = byDaySort(sortPref);
+  const listSort: SortPref =
+    view === "day"
+      ? dayView.sort
+      : view === "new"
+        ? { columnId: "createdAt", direction: "desc" }
+        : sortPref;
+  const { txns, total, loading, limit, loadTxns, removeRows, dayTotals } = useTransactions(
     listFilters,
-    sortPref,
+    listSort,
     colFilters,
     accounts,
     page,
+    { dayTotals: view === "day", review: view === "new" },
   );
+  const reviewInbox = useReviewInbox(!locked);
+  // GH #519: the "Include rows added by AI assistants" toggle on the New list.
+  const [savingReviewMcp, setSavingReviewMcp] = useState(false);
+  const [reviewMcpError, setReviewMcpError] = useState("");
 
   // Post-mutation refresh: reload the list AND notify the embedding page so it
   // can refresh sibling data (e.g. the account balance header). Used after
@@ -215,6 +335,7 @@ export function TransactionsWorkspace({
   const afterMutate = useCallback(() => {
     loadTxns();
     refreshTransactionsCalendar();
+    refreshReviewCount();
     onDataChange?.();
   }, [loadTxns, onDataChange]);
 
@@ -311,16 +432,9 @@ export function TransactionsWorkspace({
   // ── CSV export of the current filtered view ──────────────────────────
   // Re-fetches GET /api/transactions with the SAME buildTransactionQuery the
   // table uses (FINLYNQ-115 — never hand-roll params), but with page 0 + a
-  // high limit so a single request returns the whole filtered set. The route
-  // caps the underlying candidate set at 1000 rows whenever a post-decrypt
-  // (search / tag / encrypted-substring) filter is active — surfaced inline.
+  // high limit so a single request returns the whole filtered set, text
+  // searches included (the route matches them across the whole history).
   const [exporting, setExporting] = useState(false);
-  // Mirrors the server's `postDecryptFilter`: text search, tag, or any
-  // text-type per-column filter forces the in-memory 1000-row pass.
-  const hasTextSearchFilter =
-    !!filters.search ||
-    !!filters.tag ||
-    colFilters.some((f) => f.type === "text");
   const exportColumns: CsvColumn<Transaction>[] = [
     { header: "Date", accessor: (t) => t.date },
     { header: "Account", accessor: (t) => t.accountAlias || t.accountName },
@@ -340,9 +454,8 @@ export function TransactionsWorkspace({
     setExporting(true);
     try {
       // Same builder + filter/sort state the table uses; page 0 + high limit
-      // pulls the entire filtered view in one shot (the route honors `limit`
-      // directly when no post-decrypt filter is set, else caps at 1000).
-      const params = buildTransactionQuery(listFilters, sortPref, colFilters, accounts, {
+      // pulls the entire filtered view in one shot.
+      const params = buildTransactionQuery(listFilters, listSort, colFilters, accounts, {
         page: 0,
         limit: 100000,
       });
@@ -361,130 +474,49 @@ export function TransactionsWorkspace({
    * initialState seed in startEdit and refreshes the table via onSaved. */
 
 
-  /** Edit-row entry point. Runs the four-check transfer detection by
-   *  fetching siblings off `linkId` and decides which TransactionDialog
-   *  initialState shape to seed. Async to keep the dialog from flickering
-   *  open in transaction mode before flipping to transfer mode. */
-  async function startEdit(t: Transaction) {
-    // Phase 2 portfolio-ops refactor: portfolio-kind rows go to /portfolio/new
-    // — the generic dialog can't safely edit paired rows because it would
-    // leave the cash-leg sibling stale. `*_cash_leg` rows resolve back via
-    // trade_link_id on the form's load path.
-    if (t.kind) {
-      const portfolioKinds = new Set([
-        "buy",
-        "sell",
-        "buy_cash_leg",
-        "sell_cash_leg",
-        "in_kind_transfer_in",
-        "in_kind_transfer_out",
-        "fx_from",
-        "fx_to",
-        "fx_fee",
-        "portfolio_income",
-        "portfolio_expense",
-        "brokerage_deposit_in",
-        "brokerage_deposit_out",
-        "brokerage_withdrawal_in",
-        "brokerage_withdrawal_out",
-      ]);
-      if (portfolioKinds.has(t.kind)) {
-        const opForKind: Record<string, string> = {
-          buy: "buy",
-          buy_cash_leg: "buy",
-          sell: "sell",
-          sell_cash_leg: "sell",
-          in_kind_transfer_in: "transfer",
-          in_kind_transfer_out: "transfer",
-          fx_from: "fx-conversion",
-          fx_to: "fx-conversion",
-          fx_fee: "fx-conversion",
-          portfolio_income: "income-expense",
-          portfolio_expense: "income-expense",
-          brokerage_deposit_in: "deposit",
-          brokerage_deposit_out: "deposit",
-          brokerage_withdrawal_in: "withdrawal",
-          brokerage_withdrawal_out: "withdrawal",
-        };
-        const op = opForKind[t.kind] ?? "buy";
-        router.push(`/portfolio/new?op=${op}&editId=${t.id}`);
-        return;
-      }
-    }
-
-    // Four-check rule for "open this in unified Transfer mode":
-    //   1. row has link_id
-    //   2. exactly one sibling shares the link_id (so N≤2 legs)
-    //   3. the two rows reference DIFFERENT accounts
-    // The legacy `category_type === 'R'` check was intentionally relaxed
-    // (#8): transfer-shaped pairs whose category was renamed by the user
-    // (e.g. `Non-Cash - Transfers`) still open here. Anything that fails
-    // the rule (WP liquidations with N>2 legs, same-account conversions)
-    // falls back to the standard transaction-mode edit + linked-siblings.
-    let siblings: LinkedSibling[] = [];
-    if (t.linkId) {
-      try {
-        const r = await fetch(
-          `/api/transactions/linked?linkId=${encodeURIComponent(t.linkId)}&excludeId=${t.id}`,
-        );
-        const d = r.ok ? ((await r.json()) as { data?: LinkedSibling[] }) : { data: [] };
-        siblings = Array.isArray(d.data) ? d.data : [];
-      } catch {
-        siblings = [];
-      }
-      const isCleanPair =
-        siblings.length === 1 &&
-        siblings[0].accountId != null &&
-        siblings[0].accountId !== t.accountId;
-      if (isCleanPair) {
-        const sibling = siblings[0];
-        // Direction: the negative-amount leg is the source.
-        const debit: Transaction = t.amount < 0 ? t : ({ ...siblingToTransaction(sibling) });
-        const credit: Transaction = t.amount < 0 ? siblingToTransaction(sibling) : t;
-        setDialogInitial({
-          kind: "transfer-edit",
-          debit: debit as never,
-          credit: credit as never,
-          linkId: t.linkId!,
-        });
-        setDialogOpen(true);
-        return;
-      }
-    }
-
+  /** Open a new transaction pre-filled from an existing ordinary transaction. */
+  function duplicateTransaction(t: Transaction) {
     setDialogInitial({
-      kind: "transaction-edit",
-      tx: t as never,
-      linkedSiblings: siblings as unknown as DialogLinkedSibling[],
+      kind: "transaction-prefill",
+      values: {
+        date: todayISO(),
+        accountId: String(t.accountId),
+        categoryId: String(t.categoryId),
+        currency: t.enteredCurrency ?? t.currency,
+        amount: amountInputValue(t.enteredAmount ?? t.amount, t.enteredCurrency ?? t.currency),
+        payee: t.payee || "",
+        note: t.note || "",
+        tags: t.tags || "",
+        isBusiness: t.isBusiness === 1,
+      },
     });
     setDialogOpen(true);
   }
 
-  /** Convert a /api/transactions/linked sibling row into the Transaction
-   *  shape the dialog expects. Sibling responses are partial — we coerce
-   *  defaults where the table-row shape is wider. */
-  function siblingToTransaction(s: LinkedSibling): Transaction {
-    return {
-      id: s.id,
-      date: s.date,
-      accountId: s.accountId ?? 0,
-      accountName: s.accountName ?? "",
-      categoryId: s.categoryId ?? 0,
-      categoryName: s.categoryName ?? "",
-      categoryType: s.categoryType ?? "",
-      currency: s.currency,
-      amount: s.amount,
-      enteredAmount: s.enteredAmount,
-      enteredCurrency: s.enteredCurrency,
-      enteredFxRate: s.enteredFxRate,
-      quantity: s.quantity,
-      portfolioHolding: s.portfolioHolding,
-      note: s.note ?? "",
-      payee: s.payee ?? "",
-      tags: s.tags ?? "",
-      isBusiness: null,
-      linkId: null,
-    };
+  /** GH #512 — this list as a URL (filters, view, page), so a portfolio form
+   *  opened from it can come back to the same rows. Column filters and sort
+   *  are saved per user already. The account embed owns its own URL. */
+  function currentListUrl(): string {
+    if (locked) return `${window.location.pathname}${window.location.search}`;
+    const base = buildTxDrillUrl(filters);
+    const extra = new URLSearchParams();
+    if (view !== "list") extra.set("view", view);
+    if (page > 0) extra.set("page", String(page));
+    const qs = extra.toString();
+    if (!qs) return base;
+    return `${base}${base.includes("?") ? "&" : "?"}${qs}`;
+  }
+
+  /** Edit-row entry point: the dialog, or the portfolio form for paired
+   *  portfolio entries (`loadEditTarget` decides). */
+  async function startEdit(t: Transaction) {
+    const target = await loadEditTarget(t, { returnTo: currentListUrl() });
+    if (target.kind === "page") {
+      router.push(target.href);
+      return;
+    }
+    setDialogInitial(target.state);
+    setDialogOpen(true);
   }
 
   function openLinkedSibling(sibling: LinkedSibling) {
@@ -502,7 +534,7 @@ export function TransactionsWorkspace({
 
   function confirmDelete(t: Transaction) {
     setDeleteConfirmId(t.id);
-    setDeleteConfirmPayee(t.payee || `Transaction #${t.id}`);
+    setDeleteConfirmPayee(t.payee || tr("page.transactionNumber", { id: t.id }));
   }
 
   async function handleDelete() {
@@ -522,7 +554,7 @@ export function TransactionsWorkspace({
           ? (data.blockingClosureTxIds as number[])
           : [];
         setDeleteBlockedError({
-          message: data.error ?? "Delete blocked by portfolio dependencies",
+          message: data.error ?? tr("deleteDialog.blockedFallback"),
           blockingIds,
         });
         // Fetch the dry-run reallocation preview (best-effort).
@@ -543,7 +575,7 @@ export function TransactionsWorkspace({
         }
         return;
       }
-      alert(data?.error ?? `Delete failed (${res.status})`);
+      alert(data?.error ?? tr("deleteDialog.failed", { status: res.status }));
       return;
     }
     setDeleteConfirmId(null);
@@ -562,7 +594,7 @@ export function TransactionsWorkspace({
     setDeleting(false);
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
-      alert(data?.error ?? `Delete failed (${res.status})`);
+      alert(data?.error ?? tr("deleteDialog.failed", { status: res.status }));
       return;
     }
     setDeleteConfirmId(null);
@@ -672,12 +704,12 @@ export function TransactionsWorkspace({
       {showHeader && (
         <>
           <OnboardingTips page="transactions" />
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h1 className="text-2xl font-bold">Transactions</h1>
-              <p className="text-sm text-muted-foreground mt-0.5">Manage and track all your financial transactions</p>
+              <h1 className="text-2xl font-bold">{tr("page.title")}</h1>
+              <p className="text-sm text-muted-foreground mt-0.5">{tr("page.subtitle")}</p>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {/* Split button: main click → quick Transaction dialog. Chevron →
                   dropdown with every kind (Transfer + the 6 portfolio operations).
                   Phase 2 portfolio-ops UX (2026-05-25). */}
@@ -688,7 +720,7 @@ export function TransactionsWorkspace({
                   setDialogOpen(true);
                 }}
               >
-                <Plus className="h-4 w-4 mr-2" /> Add Transaction
+                <Plus className="h-4 w-4 me-2" /> {tr("page.addTransaction")}
               </Button>
               <DropdownMenu>
                 <DropdownMenuTrigger
@@ -696,7 +728,7 @@ export function TransactionsWorkspace({
                     <Button
                       variant="outline"
                       size="icon"
-                      aria-label="More transaction types"
+                      aria-label={tr("page.moreTypes")}
                     >
                       <ChevronDown className="h-4 w-4" />
                     </Button>
@@ -704,14 +736,14 @@ export function TransactionsWorkspace({
                 />
                 <DropdownMenuContent align="end" className="min-w-56">
                   <DropdownMenuGroup>
-                    <DropdownMenuLabel>Quick add</DropdownMenuLabel>
+                    <DropdownMenuLabel>{tr("page.quickAdd")}</DropdownMenuLabel>
                     <DropdownMenuItem
                       onClick={() => {
                         setDialogInitial(null);
                         setDialogOpen(true);
                       }}
                     >
-                      <Receipt className="h-4 w-4 mr-2" /> Transaction
+                      <Receipt className="h-4 w-4 me-2" /> {tr("page.menuTransaction")}
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       onClick={() => {
@@ -719,35 +751,35 @@ export function TransactionsWorkspace({
                         setDialogOpen(true);
                       }}
                     >
-                      <ArrowRightLeft className="h-4 w-4 mr-2" /> Transfer
+                      <ArrowRightLeft className="h-4 w-4 me-2" /> {tr("page.menuTransfer")}
                     </DropdownMenuItem>
                   </DropdownMenuGroup>
                   <DropdownMenuSeparator />
                   <DropdownMenuGroup>
-                    <DropdownMenuLabel>Portfolio operations</DropdownMenuLabel>
+                    <DropdownMenuLabel>{tr("page.portfolioOperations")}</DropdownMenuLabel>
                     <DropdownMenuItem onClick={() => router.push("/portfolio/new?op=buy")}>
-                      Buy
+                      {tr("page.opBuy")}
                     </DropdownMenuItem>
                     <DropdownMenuItem onClick={() => router.push("/portfolio/new?op=sell")}>
-                      Sell
+                      {tr("page.opSell")}
                     </DropdownMenuItem>
                     <DropdownMenuItem onClick={() => router.push("/portfolio/new?op=swap")}>
-                      Swap
+                      {tr("page.opSwap")}
                     </DropdownMenuItem>
                     <DropdownMenuItem onClick={() => router.push("/portfolio/new?op=transfer")}>
-                      In-kind transfer
+                      {tr("page.opInKindTransfer")}
                     </DropdownMenuItem>
                     <DropdownMenuItem onClick={() => router.push("/portfolio/new?op=income-expense")}>
-                      Income / expense
+                      {tr("page.opIncomeExpense")}
                     </DropdownMenuItem>
                     <DropdownMenuItem onClick={() => router.push("/portfolio/new?op=fx-conversion")}>
-                      FX conversion
+                      {tr("page.opFxConversion")}
                     </DropdownMenuItem>
                     <DropdownMenuItem onClick={() => router.push("/portfolio/new?op=deposit")}>
-                      Brokerage deposit
+                      {tr("page.opBrokerageDeposit")}
                     </DropdownMenuItem>
                     <DropdownMenuItem onClick={() => router.push("/portfolio/new?op=withdrawal")}>
-                      Brokerage withdrawal
+                      {tr("page.opBrokerageWithdrawal")}
                     </DropdownMenuItem>
                   </DropdownMenuGroup>
                 </DropdownMenuContent>
@@ -756,7 +788,7 @@ export function TransactionsWorkspace({
                 variant="outline"
                 onClick={() => router.push("/portfolio/new")}
               >
-                <TrendingUp className="h-4 w-4 mr-2" /> Investment Transactions
+                <TrendingUp className="h-4 w-4 me-2" /> {tr("page.investmentTransactions")}
               </Button>
             </div>
           </div>
@@ -778,33 +810,62 @@ export function TransactionsWorkspace({
         onLinkedSiblingClick={(s) => openLinkedSibling(s as LinkedSibling)}
       />
 
-      {/* List / Calendar toggle (in-app feedback 2026-10-07). */}
-      <Tabs
-        value={view}
-        onValueChange={(v) => {
-          setView(v === "calendar" ? "calendar" : "list");
-          setPage(0);
-        }}
-      >
-        <TabsList>
-          <TabsTrigger value="list" className="px-3"><List className="h-4 w-4" /> List</TabsTrigger>
-          <TabsTrigger value="calendar" className="px-3"><CalendarDays className="h-4 w-4" /> Calendar</TabsTrigger>
-        </TabsList>
-      </Tabs>
+      <div className="flex flex-wrap items-center gap-3">
+        {/* List / Calendar toggle (in-app feedback 2026-10-07). */}
+        <Tabs
+          value={view}
+          onValueChange={(v) => {
+            setView(v === "calendar" || v === "day" || v === "new" ? v : "list");
+            setPage(0);
+          }}
+        >
+          <TabsList>
+            <TabsTrigger value="list" className="px-3"><List className="h-4 w-4" /> {tr("page.viewList")}</TabsTrigger>
+            <TabsTrigger value="calendar" className="px-3"><CalendarDays className="h-4 w-4" /> {tr("page.viewCalendar")}</TabsTrigger>
+            <TabsTrigger value="day" className="px-3"><Rows3 className="h-4 w-4" /> {tr("page.viewByDay")}</TabsTrigger>
+            {!locked && (
+              <TabsTrigger value="new" className="px-3">
+                <Inbox className="h-4 w-4" /> {tr("page.viewNew")}
+                {reviewInbox.count > 0 && (
+                  <span className="ms-1 rounded-full bg-primary px-1.5 text-[10px] font-semibold leading-4 text-primary-foreground">
+                    {reviewInbox.count > 999 ? "999+" : reviewInbox.count}
+                  </span>
+                )}
+              </TabsTrigger>
+            )}
+          </TabsList>
+        </Tabs>
+        {/* Saved views (GH #427). Not on the account-scoped embed, whose
+            filters belong to the account page. */}
+        {!locked && (
+          <SavedViewsMenu<TransactionsViewConfig>
+            kind="transactions"
+            title={tr("page.savedViewsTitle")}
+            noun="view"
+            buildConfig={buildTxViewConfig}
+            onApply={applyTxViewConfig}
+            allowDefault
+            offerDateChoice
+            openViewId={openedWith.savedViewId}
+            openDefault={!openedWith.hadFilters}
+            ready={colPrefsLoaded && sortLoaded && colFiltersLoaded}
+          />
+        )}
+      </div>
 
       {/* Search + Filters */}
       <Card className="bg-muted/30 border-dashed">
         <CardContent className="pt-4 space-y-3">
           <div className="relative">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground pointer-events-none" />
+            <Search className="absolute start-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground pointer-events-none" />
             <Input
-              className="pl-9 pr-8"
-              placeholder="Search payee, note, or tags…"
+              className="ps-9 pe-8"
+              placeholder={tr("filters.searchPlaceholder")}
               value={searchInput}
               onChange={(e) => handleSearchChange(e.target.value)}
             />
             {searchInput && (
-              <button onClick={() => { setSearchInput(""); setFilters({ ...filters, search: "" }); setPage(0); }} className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded hover:bg-muted transition-colors">
+              <button onClick={() => { setSearchInput(""); setFilters({ ...filters, search: "" }); setPage(0); }} className="absolute end-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded hover:bg-muted transition-colors">
                 <X className="h-3.5 w-3.5 text-muted-foreground" />
               </button>
             )}
@@ -812,10 +873,10 @@ export function TransactionsWorkspace({
           <div className="flex flex-wrap gap-2 items-center">
             <SlidersHorizontal className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
             {/* In calendar view the calendar sets the dates (see listFilters). */}
-            {view === "list" && (
+            {view !== "calendar" && (
               <>
                 <Input type="date" className="w-36 h-8 text-xs" value={filters.startDate} onChange={(e) => { setFilters({ ...filters, startDate: e.target.value }); setPage(0); }} />
-                <span className="text-xs text-muted-foreground">to</span>
+                <span className="text-xs text-muted-foreground">{tr("filters.to")}</span>
                 <Input type="date" className="w-36 h-8 text-xs" value={filters.endDate} onChange={(e) => { setFilters({ ...filters, endDate: e.target.value }); setPage(0); }} />
               </>
             )}
@@ -826,22 +887,22 @@ export function TransactionsWorkspace({
                 value={filters.accountId}
                 onValueChange={(v) => { setFilters({ ...filters, accountId: v === "all" ? "" : v }); setPage(0); }}
                 items={[
-                  { value: "all", label: "All accounts" } satisfies ComboboxItemShape,
+                  { value: "all", label: tr("filters.allAccounts") } satisfies ComboboxItemShape,
                   // Archived accounts ARE offered here — their transactions are
                   // in the list, so you must be able to filter to them. Tagged
                   // the same way the reports account filter tags them.
                   ...sortAccount(
                     accounts.map((a): ComboboxItemShape => ({
                       value: String(a.id),
-                      label: formatAccountLabel(a) + (a.archived ? " (archived)" : ""),
+                      label: a.archived ? tr("filters.archivedAccount", { name: formatAccountLabel(a) }) : formatAccountLabel(a),
                     })),
                     (a) => Number(a.value),
                     (a, z) => (a.label ?? "").localeCompare(z.label ?? ""),
                   ),
                 ]}
-                placeholder="All accounts"
-                searchPlaceholder="Search accounts…"
-                emptyMessage="No matches"
+                placeholder={tr("filters.allAccounts")}
+                searchPlaceholder={tr("filters.searchAccounts")}
+                emptyMessage={tr("filters.noMatches")}
                 size="sm"
                 className="h-8 w-40 text-xs"
               />
@@ -850,16 +911,17 @@ export function TransactionsWorkspace({
               value={filters.categoryId}
               onValueChange={(v) => { setFilters({ ...filters, categoryId: v === "all" ? "" : v }); setPage(0); }}
               items={[
-                { value: "all", label: "All categories" } satisfies ComboboxItemShape,
+                { value: "all", label: tr("filters.allCategories") } satisfies ComboboxItemShape,
+                { value: NO_CATEGORY_FILTER_VALUE, label: NO_CATEGORY_FILTER_LABEL } satisfies ComboboxItemShape,
                 ...sortCategory(
                   categories.map((c): ComboboxItemShape => ({ value: String(c.id), label: c.name })),
                   (c) => Number(c.value),
                   (a, z) => (a.label ?? "").localeCompare(z.label ?? ""),
                 ),
               ]}
-              placeholder="All categories"
-              searchPlaceholder="Search categories…"
-              emptyMessage="No matches"
+              placeholder={tr("filters.allCategories")}
+              searchPlaceholder={tr("filters.searchCategories")}
+              emptyMessage={tr("filters.noMatches")}
               size="sm"
               className="h-8 w-44 text-xs"
             />
@@ -868,13 +930,13 @@ export function TransactionsWorkspace({
                 render={
                   <Button variant="outline" size="sm" className="h-8 text-xs gap-1.5">
                     <Columns3 className="h-3.5 w-3.5" />
-                    Columns
+                    {tr("filters.columns")}
                   </Button>
                 }
               />
               <DropdownMenuContent align="start" className="min-w-56 max-h-96 overflow-y-auto">
                 <DropdownMenuGroup>
-                  <DropdownMenuLabel>Visible columns</DropdownMenuLabel>
+                  <DropdownMenuLabel>{tr("filters.visibleColumns")}</DropdownMenuLabel>
                   {columnPrefs
                     .filter((c) => TOGGLEABLE_COLUMNS.has(c.id))
                     .map((c) => (
@@ -884,64 +946,59 @@ export function TransactionsWorkspace({
                         onCheckedChange={(v) => toggleCol(c.id, !!v)}
                         closeOnClick={false}
                       >
-                        {COLUMN_LABELS[c.id]}
+                        {colLabel(c.id)}
                       </DropdownMenuCheckboxItem>
                     ))}
                   <button
                     type="button"
                     onClick={resetColPrefs}
-                    className="w-full text-left px-2 py-1.5 text-xs text-muted-foreground hover:bg-muted/50 transition-colors mt-1 border-t"
+                    className="w-full text-start px-2 py-1.5 text-xs text-muted-foreground hover:bg-muted/50 transition-colors mt-1 border-t"
                   >
-                    Reset to default
+                    {tr("filters.resetToDefault")}
                   </button>
                 </DropdownMenuGroup>
               </DropdownMenuContent>
             </DropdownMenu>
             {(filters.id || filters.startDate || filters.endDate || (!locked && filters.accountId) || filters.categoryId || filters.search || filters.portfolioHolding || filters.tag || colFilters.length > 0 || sortPref.columnId) && (
-              <button onClick={clearFilters} className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1 transition-colors ml-1">
-                <X className="h-3 w-3" /> Clear all
+              <button onClick={clearFilters} className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1 transition-colors ms-1">
+                <X className="h-3 w-3" /> {tr("filters.clearAll")}
               </button>
             )}
             <Button
               variant="outline"
               size="sm"
-              className="h-8 text-xs gap-1.5 ml-auto"
+              className="h-8 text-xs gap-1.5 ms-auto"
               onClick={handleExport}
               disabled={exporting || total === 0}
             >
               <Download className="h-3.5 w-3.5" />
-              {exporting ? "Exporting…" : "Export CSV"}
+              {exporting ? tr("filters.exporting") : tr("filters.exportCsv")}
             </Button>
           </div>
-          {hasTextSearchFilter && (
-            <p className="text-xs text-muted-foreground">
-              Exports of a text-searched view are capped at the first 1,000 matching transactions.
-            </p>
-          )}
           {/* Issue #59 — per-column filter chips. Each chip drops just its
               own filter when clicked; "Clear all" above wipes the lot. */}
           {(colFilters.length > 0 || sortPref.columnId) && (
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs text-muted-foreground">Column filters:</span>
+              <span className="text-xs text-muted-foreground">{tr("filters.columnFilters")}</span>
               {sortPref.columnId && sortPref.direction && (
-                <Badge variant="outline" className="h-7 gap-1.5 pr-1 border-primary/30 bg-primary/5 text-primary">
+                <Badge variant="outline" className="h-7 gap-1.5 pe-1 border-primary/30 bg-primary/5 text-primary">
                   <span className="font-medium text-xs">
-                    Sort: {COLUMN_LABELS[sortPref.columnId]} {sortPref.direction === "asc" ? "↑" : "↓"}
+                    {tr("filters.sortChip", { column: colLabel(sortPref.columnId), arrow: sortPref.direction === "asc" ? "↑" : "↓" })}
                   </span>
                   <button
                     onClick={() => setSortPref({ columnId: null, direction: null })}
                     className="p-0.5 rounded hover:bg-primary/10 transition-colors"
-                    aria-label="Clear sort"
+                    aria-label={tr("filters.clearSort")}
                   >
                     <X className="h-3 w-3" />
                   </button>
                 </Badge>
               )}
               {colFilters.map((f) => {
-                const label = COLUMN_LABELS[f.columnId];
+                const label = colLabel(f.columnId);
                 let summary: string;
                 if (f.type === "date") {
-                  summary = `${f.from ?? "…"} → ${f.to ?? "…"}`;
+                  summary = `${ltrIsolate(f.from ?? "…")} ${flowArrow()} ${ltrIsolate(f.to ?? "…")}`;
                 } else if (f.type === "text") {
                   summary = `“${f.value}”`;
                 } else if (f.type === "numeric") {
@@ -950,8 +1007,9 @@ export function TransactionsWorkspace({
                 } else {
                   // enum — render labelled values where we can
                   const labels = f.values.map((v) => {
-                    if (f.columnId === "source") return labelForSource(v as TransactionSource);
+                    if (f.columnId === "source") return tr(`sources.${v as TransactionSource}`);
                     if (f.columnId === "category") {
+                      if (v === NO_CATEGORY_FILTER_VALUE) return NO_CATEGORY_FILTER_LABEL;
                       const cat = categories.find((c) => String(c.id) === v);
                       return cat?.name ?? v;
                     }
@@ -961,15 +1019,16 @@ export function TransactionsWorkspace({
                     }
                     return v;
                   });
-                  summary = labels.length <= 2 ? labels.join(", ") : `${labels[0]} + ${labels.length - 1} more`;
+                  summary = labels.length <= 2 ? labels.join(tr("filters.listSeparator")) : tr("filters.andMore", { first: labels[0], count: labels.length - 1 });
+                  if (f.exclude) summary = tr("filters.notValue", { value: summary });
                 }
                 return (
-                  <Badge key={f.columnId} variant="outline" className="h-7 gap-1.5 pr-1">
-                    <span className="font-medium text-xs">{label}: {summary}</span>
+                  <Badge key={f.columnId} variant="outline" className="h-7 gap-1.5 pe-1">
+                    <span className="font-medium text-xs">{tr("filters.chip", { label, summary })}</span>
                     <button
                       onClick={() => setColFilter(null, f.columnId)}
                       className="p-0.5 rounded hover:bg-muted transition-colors"
-                      aria-label={`Clear ${label} filter`}
+                      aria-label={tr("filters.clearColumnFilter", { label })}
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -980,13 +1039,13 @@ export function TransactionsWorkspace({
           )}
           {filters.portfolioHolding && (
             <div className="flex items-center gap-2">
-              <span className="text-xs text-muted-foreground">Holding:</span>
-              <Badge variant="outline" className="h-7 gap-1.5 pr-1 border-primary/30 bg-primary/5 text-primary">
-                <span className="font-medium">{filters.portfolioHolding}</span>
+              <span className="text-xs text-muted-foreground">{tr("filters.holding")}</span>
+              <Badge variant="outline" className="h-7 gap-1.5 pe-1 border-primary/30 bg-primary/5 text-primary">
+                <bdi className="font-medium">{filters.portfolioHolding}</bdi>
                 <button
                   onClick={() => { setFilters({ ...filters, portfolioHolding: "" }); setPage(0); }}
                   className="p-0.5 rounded hover:bg-primary/10 transition-colors"
-                  aria-label="Clear holding filter"
+                  aria-label={tr("filters.clearHolding")}
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -995,13 +1054,13 @@ export function TransactionsWorkspace({
           )}
           {filters.tag && (
             <div className="flex items-center gap-2">
-              <span className="text-xs text-muted-foreground">Tag:</span>
-              <Badge variant="outline" className="h-7 gap-1.5 pr-1 border-sky-300 bg-sky-50 text-sky-700 dark:border-sky-800 dark:bg-sky-950 dark:text-sky-300">
-                <span className="font-medium font-mono">{filters.tag}</span>
+              <span className="text-xs text-muted-foreground">{tr("filters.tag")}</span>
+              <Badge variant="outline" className="h-7 gap-1.5 pe-1 border-sky-300 bg-sky-50 text-sky-700 dark:border-sky-800 dark:bg-sky-950 dark:text-sky-300">
+                <bdi className="font-medium font-mono">{filters.tag}</bdi>
                 <button
                   onClick={() => { setFilters({ ...filters, tag: "" }); setPage(0); }}
                   className="p-0.5 rounded hover:bg-sky-100 dark:hover:bg-sky-900 transition-colors"
-                  aria-label="Clear tag filter"
+                  aria-label={tr("filters.clearTag")}
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -1012,13 +1071,13 @@ export function TransactionsWorkspace({
               drops the filter so the user can step back to the full list. */}
           {filters.id && (
             <div className="flex items-center gap-2">
-              <span className="text-xs text-muted-foreground">Transaction:</span>
-              <Badge variant="outline" className="h-7 gap-1.5 pr-1 border-primary/30 bg-primary/5 text-primary">
+              <span className="text-xs text-muted-foreground">{tr("filters.transaction")}</span>
+              <Badge variant="outline" className="h-7 gap-1.5 pe-1 border-primary/30 bg-primary/5 text-primary">
                 <span className="font-medium font-mono">#{filters.id}</span>
                 <button
                   onClick={() => { setFilters({ ...filters, id: "" }); setPage(0); }}
                   className="p-0.5 rounded hover:bg-primary/10 transition-colors"
-                  aria-label="Clear single-transaction filter"
+                  aria-label={tr("filters.clearSingle")}
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -1046,14 +1105,14 @@ export function TransactionsWorkspace({
             onOpenMonth={openCalMonth}
           />
           <div className="flex flex-wrap items-center gap-2 text-sm">
-            <span className="font-medium">{describeCalendarSelection(calMode, calAnchor, calDay)}</span>
+            <span className="font-medium">{describeCalendarSelection(calMode, calAnchor, calDay, tr)}</span>
             {calDay != null && (
               <button
                 type="button"
                 onClick={() => { setCalDay(null); setPage(0); }}
                 className="text-xs text-muted-foreground hover:text-foreground underline-offset-4 hover:underline"
               >
-                Show the whole {calMode === "week" ? "week" : "month"}
+                {tr("calendar.showWhole", { period: calMode === "week" ? "week" : "month" })}
               </button>
             )}
           </div>
@@ -1063,18 +1122,18 @@ export function TransactionsWorkspace({
       {/* Bulk action bar */}
       {someSelected && (
         <div className="flex items-center gap-3 px-4 py-2.5 bg-primary/5 border border-primary/20 rounded-lg text-sm">
-          <span className="font-medium text-primary">{selected.size} selected</span>
+          <span className="font-medium text-primary">{tr("bulk.selected", { count: selected.size })}</span>
           <div className="flex items-center gap-2 flex-1 flex-wrap">
             <Select value={bulkAction} onValueChange={(v) => { setBulkAction(v ?? ""); resetBulkFields(); }}>
-              <SelectTrigger className="w-44 h-7 text-xs"><SelectValue placeholder="Choose action…" /></SelectTrigger>
+              <SelectTrigger className="w-44 h-7 text-xs"><SelectValue placeholder={tr("bulk.chooseAction")} /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="update_category">Change category</SelectItem>
-                <SelectItem value="update_account">Change account</SelectItem>
-                <SelectItem value="update_date">Change date</SelectItem>
-                <SelectItem value="update_payee">Change payee</SelectItem>
-                <SelectItem value="update_note">Change note</SelectItem>
-                <SelectItem value="update_tags">Change tags</SelectItem>
-                <SelectItem value="delete">Delete selected</SelectItem>
+                <SelectItem value="update_category">{tr("bulk.changeCategory")}</SelectItem>
+                <SelectItem value="update_account">{tr("bulk.changeAccount")}</SelectItem>
+                <SelectItem value="update_date">{tr("bulk.changeDate")}</SelectItem>
+                <SelectItem value="update_payee">{tr("bulk.changePayee")}</SelectItem>
+                <SelectItem value="update_note">{tr("bulk.changeNote")}</SelectItem>
+                <SelectItem value="update_tags">{tr("bulk.changeTags")}</SelectItem>
+                <SelectItem value="delete">{tr("bulk.deleteSelected")}</SelectItem>
               </SelectContent>
             </Select>
             {bulkAction === "update_category" && (
@@ -1086,9 +1145,9 @@ export function TransactionsWorkspace({
                   (c) => Number(c.value),
                   (a, z) => (a.label ?? "").localeCompare(z.label ?? ""),
                 )}
-                placeholder="Select category"
-                searchPlaceholder="Search categories…"
-                emptyMessage="No matches"
+                placeholder={tr("bulk.selectCategory")}
+                searchPlaceholder={tr("filters.searchCategories")}
+                emptyMessage={tr("filters.noMatches")}
                 size="sm"
                 className="h-7 w-44 text-xs"
               />
@@ -1107,9 +1166,9 @@ export function TransactionsWorkspace({
                   (a) => Number(a.value),
                   (a, z) => (a.label ?? "").localeCompare(z.label ?? ""),
                 )}
-                placeholder="Select account"
-                searchPlaceholder="Search accounts…"
-                emptyMessage="No matches"
+                placeholder={tr("bulk.selectAccount")}
+                searchPlaceholder={tr("filters.searchAccounts")}
+                emptyMessage={tr("filters.noMatches")}
                 size="sm"
                 className="h-7 w-44 text-xs"
               />
@@ -1118,13 +1177,13 @@ export function TransactionsWorkspace({
               <Input type="date" className="h-7 text-xs w-36" value={bulkDate} onChange={(e) => setBulkDate(e.target.value)} />
             )}
             {bulkAction === "update_payee" && (
-              <Input className="h-7 text-xs w-44" placeholder="New payee" value={bulkPayee} onChange={(e) => setBulkPayee(e.target.value)} />
+              <Input className="h-7 text-xs w-44" placeholder={tr("bulk.newPayee")} value={bulkPayee} onChange={(e) => setBulkPayee(e.target.value)} />
             )}
             {bulkAction === "update_note" && (
-              <Input className="h-7 text-xs w-44" placeholder="New note" value={bulkNote} onChange={(e) => setBulkNote(e.target.value)} />
+              <Input className="h-7 text-xs w-44" placeholder={tr("bulk.newNote")} value={bulkNote} onChange={(e) => setBulkNote(e.target.value)} />
             )}
             {bulkAction === "update_tags" && (
-              <Input className="h-7 text-xs w-44" placeholder="New tags" value={bulkTags} onChange={(e) => setBulkTags(e.target.value)} />
+              <TagInput className="min-h-7 w-56 py-0.5 text-xs md:text-xs" placeholder={tr("bulk.newTags")} value={bulkTags} onValueChange={setBulkTags} hideNearDuplicateNote />
             )}
             <Button
               size="sm"
@@ -1133,16 +1192,85 @@ export function TransactionsWorkspace({
               disabled={isBulkApplyDisabled}
               variant={bulkAction === "delete" ? "destructive" : "default"}
             >
-              {bulkProcessing ? "Processing…" : "Apply"}
+              {bulkProcessing ? tr("bulk.processing") : tr("bulk.apply")}
             </Button>
           </div>
-          <button onClick={() => setSelected(new Set())} className="text-muted-foreground hover:text-foreground transition-colors">
+          <button onClick={() => setSelected(new Set())} aria-label={tr("bulk.clearSelection")} className="text-muted-foreground hover:text-foreground transition-colors">
             <X className="h-4 w-4" />
           </button>
         </div>
       )}
 
-      {/* Table — extracted to <TransactionTable> (FINLYNQ-111 Phase 2). */}
+      {view === "day" ? (
+        <TransactionsByDay
+          loading={loading}
+          txns={txns}
+          dayTotals={dayTotals}
+          sortAscending={dayView.sort.columnId === "date" && dayView.sort.direction === "asc"}
+          sortOverridden={dayView.overridden}
+          onEdit={startEdit}
+        />
+      ) : (
+      /* Table — extracted to <TransactionTable> (FINLYNQ-111 Phase 2). */
+      <>
+      {view === "new" && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 px-4 py-2.5 text-sm">
+          {txns.length > 0 ? (
+            <span className="text-muted-foreground">
+              {/* `total` can arrive as a string from the route. */}
+              {tr("review.summary", { count: Number(total), mcp: reviewInbox.includeMcp ? "yes" : "no" })}
+            </span>
+          ) : (
+            <span />
+          )}
+          <div className="flex flex-wrap items-center gap-3">
+            {/* GH #519: rows an assistant recorded over MCP; on by default. */}
+            <label className="flex cursor-pointer items-center gap-2 text-muted-foreground">
+              <input
+                type="checkbox"
+                className="h-4 w-4 accent-primary"
+                checked={reviewInbox.includeMcp}
+                disabled={savingReviewMcp}
+                onChange={async (e) => {
+                  if (savingReviewMcp) return;
+                  setSavingReviewMcp(true);
+                  setReviewMcpError("");
+                  try {
+                    const ok = await reviewInbox.setIncludeMcp(e.target.checked);
+                    if (!ok) setReviewMcpError(tr("review.saveSettingError"));
+                    setPage(0);
+                    loadTxns();
+                  } catch {
+                    setReviewMcpError(tr("review.saveSettingError"));
+                  } finally {
+                    setSavingReviewMcp(false);
+                  }
+                }}
+              />
+              {tr("review.includeMcp")}
+            </label>
+            {reviewMcpError && <span className="text-destructive">{reviewMcpError}</span>}
+            {txns.length > 0 && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={async () => {
+                  // The newest arrival on screen: rows that arrive after the click stay new.
+                  const upTo = txns.reduce<string | null>(
+                    (m, t) => (t.createdAt && (!m || t.createdAt > m) ? t.createdAt : m),
+                    null,
+                  );
+                  await reviewInbox.markAllReviewed(upTo);
+                  setPage(0);
+                  loadTxns();
+                }}
+              >
+                <CheckCheck className="h-4 w-4" /> {tr("review.markAllReviewed")}
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
       <Card>
         <CardContent className="p-0">
           <TransactionTable
@@ -1154,7 +1282,7 @@ export function TransactionsWorkspace({
             selected={selected}
             allSelected={allSelected}
             draggingCol={draggingCol}
-            sortPref={sortPref}
+            sortPref={view === "new" ? listSort : sortPref}
             filters={filters}
             setFilters={(f) => setFilters(f as typeof filters)}
             setPage={setPage}
@@ -1167,11 +1295,35 @@ export function TransactionsWorkspace({
             onColDragOver={onColDragOver}
             onColDragEnd={onColDragEnd}
             startEdit={startEdit}
+            duplicateTransaction={duplicateTransaction}
             openSplitDialog={openSplitDialog}
             confirmDelete={confirmDelete}
+            review={
+              view === "new"
+                ? {
+                    // GH #513 — take the row out in place instead of a full
+                    // reload, so the reader keeps their scroll position.
+                    onReviewed: async (t) => {
+                      const ok = await reviewInbox.markReviewed([t.id]);
+                      if (!ok) {
+                        loadTxns();
+                        return;
+                      }
+                      // The last row on a later page: step back a page.
+                      if (txns.length === 1 && page > 0) {
+                        setPage(page - 1);
+                        return;
+                      }
+                      await removeRows([t.id]);
+                    },
+                  }
+                : undefined
+            }
           />
         </CardContent>
       </Card>
+      </>
+      )}
 
       {/* Pagination */}
       <Pagination page={page} limit={limit} total={total} onPageChange={setPage} />
@@ -1188,21 +1340,19 @@ export function TransactionsWorkspace({
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-destructive">
               <AlertTriangle className="h-4 w-4" />
-              Delete Transaction
+              {tr("deleteDialog.title")}
             </DialogTitle>
           </DialogHeader>
           {deleteBlockedError ? (
             <div className="space-y-3">
               <p className="text-sm text-amber-900 dark:text-amber-200">
-                This transaction opened a lot that has since been sold or
-                transferred out. You can still delete it — the dependent
-                transactions below will be re-matched to your other lots.
+                {tr("deleteDialog.lotBlocked")}
               </p>
               {/* FINLYNQ-176 — reallocation preview (affected years + shorts). */}
               <LotReallocationNotice preview={reallocPreview} loading={reallocLoading} />
               {deleteBlockedError.blockingIds.length > 0 && (
                 <div className="rounded-md border border-border bg-muted/40 p-3 text-xs">
-                  <p className="font-medium mb-1.5">Dependent rows:</p>
+                  <p className="font-medium mb-1.5">{tr("deleteDialog.dependentRows")}</p>
                   <ul className="space-y-1">
                     {deleteBlockedError.blockingIds.map((id) => (
                       <li key={id}>
@@ -1215,7 +1365,7 @@ export function TransactionsWorkspace({
                             setReallocPreview(null);
                           }}
                         >
-                          Transaction #{id}
+                          {tr("page.transactionNumber", { id })}
                         </Link>
                       </li>
                     ))}
@@ -1233,7 +1383,7 @@ export function TransactionsWorkspace({
                     setReallocPreview(null);
                   }}
                 >
-                  Cancel
+                  {tr("deleteDialog.cancel")}
                 </Button>
                 <Button
                   variant="destructive"
@@ -1241,19 +1391,19 @@ export function TransactionsWorkspace({
                   disabled={deleting || reallocLoading}
                   onClick={handleReallocateDelete}
                 >
-                  {deleting ? "Deleting…" : "Reallocate & delete"}
+                  {deleting ? tr("deleteDialog.deleting") : tr("deleteDialog.reallocateDelete")}
                 </Button>
               </div>
             </div>
           ) : (
             <>
               <p className="text-sm text-muted-foreground">
-                Are you sure you want to delete <strong>{deleteConfirmPayee}</strong>? This cannot be undone.
+                {tr.rich("deleteDialog.confirm", { name: deleteConfirmPayee, strong: (c) => <strong><bdi>{c}</bdi></strong> })}
               </p>
               <div className="flex gap-2 mt-2">
-                <Button variant="outline" className="flex-1" onClick={() => setDeleteConfirmId(null)}>Cancel</Button>
+                <Button variant="outline" className="flex-1" onClick={() => setDeleteConfirmId(null)}>{tr("deleteDialog.cancel")}</Button>
                 <Button variant="destructive" className="flex-1" disabled={deleting} onClick={handleDelete}>
-                  {deleting ? "Deleting…" : "Delete"}
+                  {deleting ? tr("deleteDialog.deleting") : tr("deleteDialog.delete")}
                 </Button>
               </div>
             </>
@@ -1267,16 +1417,16 @@ export function TransactionsWorkspace({
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-destructive">
               <AlertTriangle className="h-4 w-4" />
-              Delete {selected.size} Transactions
+              {tr("bulk.deleteTitle", { count: selected.size })}
             </DialogTitle>
           </DialogHeader>
           <p className="text-sm text-muted-foreground">
-            This will permanently delete <strong>{selected.size} transaction{selected.size !== 1 ? "s" : ""}</strong>. This cannot be undone.
+            {tr.rich("bulk.deleteBody", { count: selected.size, strong: (c) => <strong>{c}</strong> })}
           </p>
           <div className="flex gap-2 mt-2">
-            <Button variant="outline" className="flex-1" onClick={() => setBulkDeleteConfirm(false)}>Cancel</Button>
+            <Button variant="outline" className="flex-1" onClick={() => setBulkDeleteConfirm(false)}>{tr("deleteDialog.cancel")}</Button>
             <Button variant="destructive" className="flex-1" disabled={bulkProcessing} onClick={confirmBulkDelete}>
-              {bulkProcessing ? "Deleting…" : `Delete ${selected.size}`}
+              {bulkProcessing ? tr("deleteDialog.deleting") : tr("bulk.deleteCount", { count: selected.size })}
             </Button>
           </div>
         </DialogContent>

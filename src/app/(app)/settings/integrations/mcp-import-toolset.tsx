@@ -95,7 +95,7 @@ export function McpImportToolsetCard() {
               disabled={saving}
               onClick={() => void update(!enabled)}
             >
-              {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+              {saving ? <Loader2 className="me-2 h-4 w-4 animate-spin" /> : null}
               {enabled ? "Enabled" : "Enable"}
             </Button>
           </div>

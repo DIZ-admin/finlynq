@@ -25,6 +25,8 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+
+import { isoDateSchema } from "@/lib/schemas/iso-date";
 import { requireAuth } from "@/lib/auth/require-auth";
 import { requireEncryption } from "@/lib/auth/require-encryption";
 import { encryptField } from "@/lib/crypto/envelope";
@@ -34,13 +36,19 @@ import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { validateBody, safeErrorMessage, logApiError } from "@/lib/validate";
 import { verifyOwnership, OwnershipError } from "@/lib/verify-ownership";
 import { deleteTransactionsCascade } from "@/lib/transactions/delete-cascade";
+import { stampSnapshotDirtyForTxIds } from "@/lib/transactions/snapshot-dirty-for-tx";
 
 const { transactions } = schema;
 
 // Issue #28: every UPDATE site bumps updated_at = NOW() so the audit
 // timestamp reflects the row's last mutation. Hoisted into a constant so
 // re-using it in each switch arm reads as one chokepoint.
-const AUDIT_BUMP = { updatedAt: sql`NOW()` } as const;
+// GH #474 — a bulk edit also counts as reviewing those rows (the New list on
+// the Transactions page); a row already marked keeps its first time.
+const AUDIT_BUMP = {
+  updatedAt: sql`NOW()`,
+  reviewedAt: sql`COALESCE(${transactions.reviewedAt}, NOW())`,
+} as const;
 
 const bulkSchema = z.discriminatedUnion("action", [
   z.object({
@@ -60,7 +68,7 @@ const bulkSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("update_date"),
     ids: z.array(z.number()).min(1),
-    date: z.string(),
+    date: isoDateSchema,
   }),
   z.object({
     action: z.literal("update_note"),
@@ -165,7 +173,7 @@ export async function POST(request: NextRequest) {
         // Shared chokepoint — link-sibling cascade, portfolio edit-guard, lot
         // reversal, one-statement delete, snapshot-dirty markers, tx-cache
         // invalidation. The whole cascade runs in one DB transaction.
-        const outcome = await deleteTransactionsCascade(userId, ids);
+        const outcome = await deleteTransactionsCascade(userId, ids, { setAsideAutoBankRows: true });
         if (!outcome.ok) {
           if (outcome.reason === "not_found") {
             return NextResponse.json({ error: "Not found" }, { status: 404 });
@@ -198,19 +206,25 @@ export async function POST(request: NextRequest) {
         break;
 
       case "update_account":
+        // Balance history is stale on the OLD account and the new one.
+        await stampSnapshotDirtyForTxIds(userId, ids);
         await db
           .update(transactions)
           .set({ accountId: parsed.data.accountId, ...AUDIT_BUMP })
           .where(and(inArray(transactions.id, ids), eq(transactions.userId, userId)))
           ;
+        await stampSnapshotDirtyForTxIds(userId, ids);
         break;
 
       case "update_date":
+        // Stale from the earlier of the old and the new date.
+        await stampSnapshotDirtyForTxIds(userId, ids);
         await db
           .update(transactions)
           .set({ date: parsed.data.date, ...AUDIT_BUMP })
           .where(and(inArray(transactions.id, ids), eq(transactions.userId, userId)))
           ;
+        await stampSnapshotDirtyForTxIds(userId, ids);
         break;
 
       case "update_note":

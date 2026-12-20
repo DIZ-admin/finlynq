@@ -47,6 +47,35 @@ export interface SimpleFinAccount {
   /** Epoch seconds. */
   "balance-date"?: number;
   transactions?: SimpleFinTransaction[];
+  /** SimpleFIN Bridge extension: positions on an investment account (GH #511). */
+  holdings?: SimpleFinHolding[];
+}
+
+/**
+ * One SimpleFIN Bridge holding record. Every field is optional and loosely
+ * typed: brokerages differ, and a 401k feed can send one record per lot or
+ * source (employee vs employer) for the same symbol. `cost_basis` is sometimes
+ * the whole position's cost, not per share, so it is not read.
+ */
+export interface SimpleFinHolding {
+  id?: string;
+  symbol?: string | null;
+  description?: string | null;
+  currency?: string | null;
+  shares?: string | number | null;
+  market_value?: string | number | null;
+  cost_basis?: string | number | null;
+  purchase_price?: string | number | null;
+}
+
+/** Holdings summed per symbol for one account (GH #511). */
+export interface SimplefinHoldingRow {
+  /** Upper-cased, trimmed symbol. */
+  symbol: string;
+  /** Total shares across every record for the symbol. */
+  shares: number;
+  /** Total market value across the records, or null when any record lacks one. */
+  marketValue: number | null;
 }
 
 export interface SimpleFinAccountsResponse {
@@ -89,6 +118,8 @@ export interface SimplefinAccountRows {
   rows: RawTransaction[];
   /** Pending transactions (excluded from `rows`) — for the snapshot table. */
   pending: SimplefinPendingRow[];
+  /** Holdings per symbol (GH #511); empty when the feed sends none. */
+  holdings: SimplefinHoldingRow[];
 }
 
 export interface SimplefinTransformResult {
@@ -97,6 +128,10 @@ export interface SimplefinTransformResult {
   skippedPending: number;
   /** Provider-reported errors + per-row rejections (bad amount / date). */
   errors: string[];
+  /** The provider-reported subset of `errors` (SimpleFIN's own messages, e.g.
+   *  a bank connection that needs attention), so callers can tell them apart
+   *  from rows this transform rejected. */
+  providerErrors: string[];
 }
 
 export interface SimplefinTransformOptions {
@@ -107,6 +142,36 @@ export interface SimplefinTransformOptions {
 }
 
 /** Epoch seconds → "YYYY-MM-DD" (UTC). Empty string on a non-finite input. */
+function toFiniteNumber(v: unknown): number | null {
+  if (v == null || v === "") return null;
+  const n = typeof v === "number" ? v : parseFloat(String(v).replace(/,/g, ""));
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * GH #511: sum a SimpleFIN account's holding records per symbol. Records with
+ * no symbol or no usable share count are skipped. Symbols are compared
+ * upper-cased and trimmed.
+ */
+export function sumHoldingsBySymbol(holdings: SimpleFinHolding[] | undefined | null): SimplefinHoldingRow[] {
+  if (!Array.isArray(holdings)) return [];
+  const bySymbol = new Map<string, SimplefinHoldingRow>();
+  for (const h of holdings) {
+    const symbol = typeof h?.symbol === "string" ? h.symbol.trim().toUpperCase() : "";
+    const shares = toFiniteNumber(h?.shares);
+    if (!symbol || shares == null) continue;
+    const mv = toFiniteNumber(h?.market_value);
+    const cur = bySymbol.get(symbol);
+    if (cur) {
+      cur.shares += shares;
+      cur.marketValue = cur.marketValue == null || mv == null ? null : cur.marketValue + mv;
+    } else {
+      bySymbol.set(symbol, { symbol, shares, marketValue: mv });
+    }
+  }
+  return [...bySymbol.values()];
+}
+
 export function epochToISODate(epochSeconds: number): string {
   if (!Number.isFinite(epochSeconds) || epochSeconds <= 0) return "";
   return new Date(epochSeconds * 1000).toISOString().slice(0, 10);
@@ -118,9 +183,43 @@ function normalizeCurrency(raw: string | undefined, fallback: string): string {
   return fallback;
 }
 
+/**
+ * The protocol says `errors` holds strings, but this list ends up rendered on
+ * a page, so a non-string entry is reduced to text here rather than trusted.
+ */
+function providerErrorText(raw: unknown): string {
+  if (typeof raw === "string") return raw.trim();
+  if (raw && typeof raw === "object") {
+    const o = raw as Record<string, unknown>;
+    const msg = o.msg ?? o.message;
+    if (typeof msg === "string") return msg.trim();
+  }
+  if (raw == null) return "";
+  try {
+    return JSON.stringify(raw);
+  } catch {
+    return String(raw);
+  }
+}
+
 function parseAmount(raw: string | number): number {
   const n = typeof raw === "number" ? raw : parseFloat(raw);
   return Number.isFinite(n) ? Math.round(n * 100) / 100 : NaN;
+}
+
+/**
+ * GH #464 — a merchant category code as stored: exactly four digits, with
+ * `0000` (what some banks send for "none", e.g. on card payments) treated as
+ * none. COPY of `normalizeMerchantCategoryCode` in
+ * pf-app/src/lib/transactions/merchant-category-code.ts — this package is
+ * zero-dependency and can't import it. Keep the two in sync.
+ */
+export function normalizeMerchantCategoryCode(raw: unknown): string | null {
+  if (raw == null) return null;
+  const s = String(raw).trim();
+  if (!/^\d{4}$/.test(s)) return null;
+  if (s === "0000") return null;
+  return s;
 }
 
 /**
@@ -153,7 +252,10 @@ export function simplefinToRawTransactions(
 ): SimplefinTransformResult {
   const defaultCurrency = opts.defaultCurrency ?? "USD";
   const includePending = opts.includePending ?? false;
-  const errors: string[] = [...(resp.errors ?? [])];
+  const providerErrors: string[] = (resp.errors ?? [])
+    .map(providerErrorText)
+    .filter((e) => e !== "");
+  const errors: string[] = [...providerErrors];
   let skippedPending = 0;
 
   const accounts: SimplefinAccountRows[] = [];
@@ -195,10 +297,10 @@ export function simplefinToRawTransactions(
       const payee = (tx.payee || tx.description || "").trim();
       const memo = (tx.memo || "").trim();
       const note = memo && memo !== payee ? memo : undefined;
-      // Merchant category code → a `mcc:<code>` tag so auto-categorization rules
-      // can match on it (e.g. "tags contains mcc:5812" → Dining).
-      const mcc = (tx.mcc || "").trim();
-      const tags = mcc ? `mcc:${mcc}` : undefined;
+      // GH #464 — the merchant category code goes in its own field (stored in
+      // `merchant_category_code`), not a `mcc:<code>` tag. Rules still match
+      // `tags contains mcc:5812` through a virtual tag (auto-categorize.ts).
+      const merchantCategoryCode = normalizeMerchantCategoryCode(tx.mcc);
 
       rows.push({
         date,
@@ -207,8 +309,8 @@ export function simplefinToRawTransactions(
         payee,
         currency,
         note,
-        tags,
         fitId: tx.id,
+        ...(merchantCategoryCode ? { merchantCategoryCode } : {}),
       });
     }
 
@@ -228,8 +330,9 @@ export function simplefinToRawTransactions(
       balanceDate,
       rows,
       pending,
+      holdings: sumHoldingsBySymbol(acct.holdings),
     });
   }
 
-  return { accounts, skippedPending, errors };
+  return { accounts, skippedPending, errors, providerErrors };
 }

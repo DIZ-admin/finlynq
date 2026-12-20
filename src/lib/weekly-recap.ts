@@ -6,8 +6,12 @@ import { tryDecryptField } from "@/lib/crypto/envelope";
 import { getDisplayCurrency, getRateMap, convertWithRateMap } from "@/lib/fx-service";
 import { convertReportingSlice } from "@/lib/fx/reporting-amount";
 import { advanceStaleSubscriptionDatesSafe } from "@/lib/subscriptions/advance-next-dates";
+import { loadBudgetMonth } from "@/lib/budgets/load-month";
+import { spendingUnits } from "@/lib/budgets/month-units";
 
-const { categories, transactions, budgets } = schema;
+const { categories, transactions } = schema;
+/** Category-level money flows: split rows count under their own category. */
+const flows = schema.transactionCategoryFlows;
 
 type RateCtx = { displayCurrency: string; rateMap: Map<string, number> };
 
@@ -83,22 +87,22 @@ async function getSpendingForPeriod(userId: string, start: string, end: string, 
     .select({
       categoryId: categories.id,
       categoryNameCt: categories.nameCt,
-      currency: transactions.currency,
-      reportingCurrency: transactions.reportingCurrency,
-      totalAmount: sql<number>`SUM(${transactions.amount})`,
-      totalReporting: sql<number | null>`SUM(${transactions.reportingAmount})`,
+      currency: flows.currency,
+      reportingCurrency: flows.reportingCurrency,
+      totalAmount: sql<number>`SUM(${flows.amount})`,
+      totalReporting: sql<number | null>`SUM(${flows.reportingAmount})`,
     })
-    .from(transactions)
-    .leftJoin(categories, eq(transactions.categoryId, categories.id))
+    .from(flows)
+    .leftJoin(categories, eq(flows.categoryId, categories.id))
     .where(
       and(
-        eq(transactions.userId, userId),
-        gte(transactions.date, start),
-        lte(transactions.date, end),
+        eq(flows.userId, userId),
+        gte(flows.date, start),
+        lte(flows.date, end),
         eq(categories.type, "E")
       )
     )
-    .groupBy(categories.id, categories.nameCt, transactions.currency, transactions.reportingCurrency)
+    .groupBy(categories.id, categories.nameCt, flows.currency, flows.reportingCurrency)
     .all();
 
   // Collapse the per-currency slices back to one converted total per category.
@@ -126,22 +130,22 @@ async function getIncomeForPeriod(userId: string, start: string, end: string, fx
   // (currency, reporting_currency) slice via stored reporting_amount.
   const rows = await db
     .select({
-      currency: transactions.currency,
-      reportingCurrency: transactions.reportingCurrency,
-      totalAmount: sql<number>`SUM(${transactions.amount})`,
-      totalReporting: sql<number | null>`SUM(${transactions.reportingAmount})`,
+      currency: flows.currency,
+      reportingCurrency: flows.reportingCurrency,
+      totalAmount: sql<number>`SUM(${flows.amount})`,
+      totalReporting: sql<number | null>`SUM(${flows.reportingAmount})`,
     })
-    .from(transactions)
-    .leftJoin(categories, eq(transactions.categoryId, categories.id))
+    .from(flows)
+    .leftJoin(categories, eq(flows.categoryId, categories.id))
     .where(
       and(
-        eq(transactions.userId, userId),
-        gte(transactions.date, start),
-        lte(transactions.date, end),
+        eq(flows.userId, userId),
+        gte(flows.date, start),
+        lte(flows.date, end),
         eq(categories.type, "I")
       )
     )
-    .groupBy(transactions.currency, transactions.reportingCurrency)
+    .groupBy(flows.currency, flows.reportingCurrency)
     .all();
   const total = rows.reduce((s, r) => s + convertReportingSlice(r, fx.displayCurrency, fx.rateMap), 0);
   return Math.round(total * 100) / 100;
@@ -175,55 +179,17 @@ export async function generateWeeklyRecap(userId: string, endDate?: string, dek?
   // Budget status for current month
   const now = parseDateOnly(weekEnd);
   const month = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
-  const [y, m] = month.split("-").map(Number);
-  const monthStart = `${month}-01`;
-  const monthEnd = `${month}-${new Date(Date.UTC(y, m, 0)).getUTCDate()}`;
-
-  // Stream D Phase 4 — plaintext name dropped.
-  // FINLYNQ-123 — budget "spent" is a month-to-date FLOW figure compared against
-  // a display-currency budget amount, so aggregate per
-  // (category, currency, reporting_currency) and convert each slice before the
-  // pctUsed comparison. Never compare a raw mixed-currency sum to the budget.
-  const budgetRows = await db
-    .select({
-      budgetId: budgets.id,
-      categoryId: categories.id,
-      categoryCt: categories.nameCt,
-      budget: budgets.amount,
-      currency: transactions.currency,
-      reportingCurrency: transactions.reportingCurrency,
-      totalAmount: sql<number>`COALESCE(SUM(CASE WHEN ${transactions.date} >= ${monthStart} AND ${transactions.date} <= ${monthEnd} THEN ${transactions.amount} ELSE 0 END), 0)`,
-      totalReporting: sql<number | null>`SUM(CASE WHEN ${transactions.date} >= ${monthStart} AND ${transactions.date} <= ${monthEnd} THEN ${transactions.reportingAmount} ELSE 0 END)`,
-    })
-    .from(budgets)
-    .leftJoin(categories, eq(budgets.categoryId, categories.id))
-    .leftJoin(transactions, eq(transactions.categoryId, budgets.categoryId))
-    .where(and(eq(budgets.month, month), eq(budgets.userId, userId)))
-    .groupBy(budgets.id, categories.id, categories.nameCt, budgets.amount, transactions.currency, transactions.reportingCurrency)
-    .all();
-
-  const budgetMap = new Map<number, { category: string; budget: number; spent: number }>();
-  for (const r of budgetRows) {
-    const converted = convertReportingSlice(r, fx.displayCurrency, fx.rateMap);
-    const entry = budgetMap.get(r.budgetId) ?? {
-      category: (r.categoryCt && dek ? tryDecryptField(dek, r.categoryCt, "categories.name_ct") : null) ?? "Unknown",
-      budget: r.budget,
-      spent: 0,
-    };
-    entry.spent += converted;
-    budgetMap.set(r.budgetId, entry);
-  }
-
-  const budgetStatus = Array.from(budgetMap.values())
-    .map((r) => {
-      const spent = Math.abs(r.spent);
-      return {
-        category: r.category,
-        budget: r.budget,
-        spent: Math.round(spent * 100) / 100,
-        pctUsed: r.budget > 0 ? Math.round((spent / r.budget) * 100) : 0,
-      };
-    })
+  // Read from the month model (GH #509 phase 1): group and attribute-value
+  // lines count as one budget, rollover is included, and accounts set to count
+  // as debt payments or not at all are left out, exactly as on the Budgets page.
+  const budgetMonth = await loadBudgetMonth(userId, dek ?? null, month, fx.displayCurrency);
+  const budgetStatus = spendingUnits(budgetMonth)
+    .map((u) => ({
+      category: u.name || "Unknown",
+      budget: u.available,
+      spent: Math.round(u.spent * 100) / 100,
+      pctUsed: u.pctUsed ?? 0,
+    }))
     .sort((a, b) => b.pctUsed - a.pctUsed);
 
   // Stream D Phase 4 — plaintext name dropped.
@@ -233,25 +199,25 @@ export async function generateWeeklyRecap(userId: string, endDate?: string, dek?
   // so the "largest" expenses are correct across currencies.
   const notable = await db
     .select({
-      date: transactions.date,
-      payee: transactions.payee,
+      date: flows.date,
+      payee: flows.payee,
       categoryNameCt: categories.nameCt,
-      amount: transactions.amount,
-      currency: transactions.currency,
-      reportingCurrency: transactions.reportingCurrency,
-      reportingAmount: transactions.reportingAmount,
+      amount: flows.amount,
+      currency: flows.currency,
+      reportingCurrency: flows.reportingCurrency,
+      reportingAmount: flows.reportingAmount,
     })
-    .from(transactions)
-    .leftJoin(categories, eq(transactions.categoryId, categories.id))
+    .from(flows)
+    .leftJoin(categories, eq(flows.categoryId, categories.id))
     .where(
       and(
-        eq(transactions.userId, userId),
-        gte(transactions.date, weekStart),
-        lte(transactions.date, weekEnd),
+        eq(flows.userId, userId),
+        gte(flows.date, weekStart),
+        lte(flows.date, weekEnd),
         eq(categories.type, "E")
       )
     )
-    .orderBy(sql`${transactions.amount} ASC`)
+    .orderBy(sql`${flows.amount} ASC`)
     .limit(50)
     .all();
 
@@ -285,6 +251,8 @@ export async function generateWeeklyRecap(userId: string, endDate?: string, dek?
       and(
         eq(schema.subscriptions.userId, userId),
         eq(schema.subscriptions.status, "active"),
+        // Feedback #36: upcoming BILLS only; recurring income is money in.
+        eq(schema.subscriptions.type, "bill"),
         gte(schema.subscriptions.nextDate, weekEnd),
         lte(schema.subscriptions.nextDate, weekAhead)
       )

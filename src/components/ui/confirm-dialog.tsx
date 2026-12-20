@@ -18,6 +18,7 @@
  */
 
 import { AlertTriangle } from "lucide-react";
+import { useTranslations } from "next-intl";
 import {
   Dialog,
   DialogContent,
@@ -44,6 +45,9 @@ export interface ConfirmDialogProps {
   busy?: boolean;
   /** Busy label shown on the confirm button. Defaults to "Deleting…". */
   busyLabel?: string;
+  /** "destructive" (default: red title, warning icon, red button) or
+   *  "default" for a confirm that loses nothing (GH #470: completing a goal). */
+  tone?: "destructive" | "default";
 }
 
 export function ConfirmDialog({
@@ -51,12 +55,16 @@ export function ConfirmDialog({
   onOpenChange,
   title,
   description,
-  confirmLabel = "Delete",
-  cancelLabel = "Cancel",
+  confirmLabel,
+  cancelLabel,
   onConfirm,
   busy = false,
-  busyLabel = "Deleting…",
+  busyLabel,
+  tone = "destructive",
 }: ConfirmDialogProps) {
+  const t = useTranslations("ui.confirm");
+  const tc = useTranslations("common");
+  const destructive = tone === "destructive";
   return (
     <Dialog
       open={open}
@@ -68,8 +76,8 @@ export function ConfirmDialog({
     >
       <DialogContent className="sm:max-w-sm">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-destructive">
-            <AlertTriangle className="h-4 w-4" />
+          <DialogTitle className={destructive ? "flex items-center gap-2 text-destructive" : "flex items-center gap-2"}>
+            {destructive && <AlertTriangle className="h-4 w-4" />}
             {title}
           </DialogTitle>
         </DialogHeader>
@@ -81,15 +89,15 @@ export function ConfirmDialog({
             disabled={busy}
             onClick={() => onOpenChange(false)}
           >
-            {cancelLabel}
+            {cancelLabel ?? tc("cancel")}
           </Button>
           <Button
-            variant="destructive"
+            variant={destructive ? "destructive" : "default"}
             className="flex-1"
             disabled={busy}
             onClick={onConfirm}
           >
-            {busy ? busyLabel : confirmLabel}
+            {busy ? (busyLabel ?? t("deleting")) : (confirmLabel ?? tc("delete"))}
           </Button>
         </div>
       </DialogContent>

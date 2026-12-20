@@ -129,10 +129,14 @@ const HTTP_GROUP_FILES = [
   "rules",
   "loans",
   "lots",
+  "security-prices",
   "fx",
   "subscriptions",
   "imports",
   "reconcile",
+  "guidance",
+  "saved-views",
+  "category-attributes",
 ].map((g) => join(REPO_ROOT, "mcp-server", "tools", `${g}.ts`));
 const STDIO_FILES = [
   join(REPO_ROOT, "mcp-server", "register-core-tools.ts"),

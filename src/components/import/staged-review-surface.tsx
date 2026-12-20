@@ -31,6 +31,7 @@ import {
   useState,
 } from "react";
 import { useSearchParams } from "next/navigation";
+import { useTranslations } from "next-intl";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Info } from "lucide-react";
@@ -52,8 +53,11 @@ import {
 } from "@/lib/import/bank-ledger-projection";
 import { type DbTransactionRow } from "@/components/import/reconcile/db-pane";
 import { computePanePairing } from "@/lib/reconcile/pane-pairing";
+import { recentBalanceWarnings } from "@/lib/reconcile/balance-warning-window";
+import { localDateISO } from "@/lib/utils/date";
 import { MatchStatusLegend } from "@/components/import/reconcile/match-status";
 import {
+  SuggestionsGroup,
   type SuggestionDisplay,
 } from "@/components/import/reconcile/suggestions-group";
 import { ConfirmDeleteBankRow } from "@/components/reconcile/confirm-delete-bank-row";
@@ -78,6 +82,8 @@ export function StagedReviewSurface({
   embedded?: boolean;
   accountScope?: number | null;
 }) {
+  const t = useTranslations("import.staging.review");
+  const tc = useTranslations("common");
   const { list, loading, error, loadList } = useStagedImports();
   const [openId, setOpenId] = useState<string | null>(null);
   const {
@@ -168,11 +174,11 @@ export function StagedReviewSurface({
           ),
         );
       } catch (e) {
-        setToast({ type: "error", msg: e instanceof Error ? e.message : "Failed to load" });
+        setToast({ type: "error", msg: e instanceof Error ? e.message : t("loadFailed") });
         setOpenId(null);
       }
     },
-    [loadDetail],
+    [loadDetail, t],
   );
 
   const closeDetail = useCallback(() => {
@@ -228,7 +234,7 @@ export function StagedReviewSurface({
       if (match) {
         opts.push({
           id: match.id,
-          name: safeName(match.name, "Account", match.id),
+          name: safeName(match.name, t("accountFallback"), match.id),
           currency: match.currency,
           rowCount: count,
         });
@@ -239,14 +245,14 @@ export function StagedReviewSurface({
       if (bound) {
         opts.push({
           id: bound.id,
-          name: safeName(bound.name, "Account", bound.id),
+          name: safeName(bound.name, t("accountFallback"), bound.id),
           currency: bound.currency,
           rowCount: detail.rows.length,
         });
       }
     }
     return opts;
-  }, [detail, accounts]);
+  }, [detail, accounts, t]);
 
   // Pick a default account: URL ?account= → first option's id → null.
   useEffect(() => {
@@ -412,6 +418,12 @@ export function StagedReviewSurface({
     return out;
   }, [dbRows]);
   const driftCurrency = dbRows[0]?.currency ?? "USD";
+  // The banner lists only the last six months. Apply the same window here so
+  // a file whose only mismatches are old falls through to the ledger check.
+  const fileWarnings = useMemo<BalanceWarning[]>(
+    () => recentBalanceWarnings(detail?.balanceWarnings ?? [], localDateISO()),
+    [detail],
+  );
 
   // Anchors-only approve detector. When every staged row is already in
   // the bank ledger (skipped_duplicate) or already linked to a system-side
@@ -491,11 +503,11 @@ export function StagedReviewSurface({
         if (res.status === 423) {
           throw new Error(
             data?.message ||
-              "Your session needs to be unlocked. Reload and sign in again.",
+              t("sessionLocked"),
           );
         }
         if (!res.ok) {
-          throw new Error(data?.error || "Failed to update row");
+          throw new Error(data?.error || t("updateRowFailed"));
         }
         const updated = data.row as StagedEditableRow;
         setDetail((d) => {
@@ -509,14 +521,14 @@ export function StagedReviewSurface({
       } catch (e) {
         setToast({
           type: "error",
-          msg: e instanceof Error ? e.message : "Failed to update row",
+          msg: e instanceof Error ? e.message : t("updateRowFailed"),
         });
         return null;
       } finally {
         setBusyKey(null);
       }
     },
-    [openId, setDetail],
+    [openId, setDetail, t],
   );
 
   /** Mirror the back-reference on a DB row in local state so the
@@ -792,19 +804,19 @@ export function StagedReviewSurface({
         );
         const data = await res.json();
         if (!res.ok) {
-          throw new Error(data?.error || "Failed to flag transaction");
+          throw new Error(data?.error || t("flagFailed"));
         }
         updateDbRowFlag(transactionId, { kind: "missing_from_statement", note: null });
       } catch (e) {
         setToast({
           type: "error",
-          msg: e instanceof Error ? e.message : "Failed to flag transaction",
+          msg: e instanceof Error ? e.message : t("flagFailed"),
         });
       } finally {
         setBusyKey(null);
       }
     },
-    [updateDbRowFlag],
+    [updateDbRowFlag, t],
   );
 
   const unflagDbRow = useCallback(
@@ -817,19 +829,19 @@ export function StagedReviewSurface({
         );
         const data = await res.json();
         if (!res.ok) {
-          throw new Error(data?.error || "Failed to remove flag");
+          throw new Error(data?.error || t("unflagFailed"));
         }
         updateDbRowFlag(transactionId, null);
       } catch (e) {
         setToast({
           type: "error",
-          msg: e instanceof Error ? e.message : "Failed to remove flag",
+          msg: e instanceof Error ? e.message : t("unflagFailed"),
         });
       } finally {
         setBusyKey(null);
       }
     },
-    [updateDbRowFlag],
+    [updateDbRowFlag, t],
   );
 
   // Per-row bank-transaction delete on /import/pending (2026-05-27).
@@ -877,13 +889,13 @@ export function StagedReviewSurface({
       } catch (e) {
         setToast({
           type: "error",
-          msg: e instanceof Error ? e.message : "Failed to delete bank row",
+          msg: e instanceof Error ? e.message : t("deleteBankRowFailed"),
         });
       } finally {
         setBusyKey(null);
       }
     },
-    [dbRows, setDbRows],
+    [dbRows, setDbRows, t],
   );
 
   // FINLYNQ-124 — live BANK-ledger staging calc behind ReconciliationCallout.
@@ -968,9 +980,7 @@ export function StagedReviewSurface({
         });
         setToast({
           type: "error",
-          msg: `${data?.data?.rowIds?.length ?? 0} row${
-            (data?.data?.rowIds?.length ?? 0) === 1 ? "" : "s"
-          } need a category before import`,
+          msg: t("needCategory", { count: data?.data?.rowIds?.length ?? 0 }),
         });
         return;
       }
@@ -980,11 +990,11 @@ export function StagedReviewSurface({
         // fix the underlying schema/migration issue.
         setToast({
           type: "error",
-          msg: `Bank-ledger write failed: ${data.error ?? "Unknown error"}`,
+          msg: t("bankLedgerWriteFailed", { error: data.error ?? t("unknownError") }),
         });
         return;
       }
-      if (!res.ok) throw new Error(data.error || "Approve failed");
+      if (!res.ok) throw new Error(data.error || t("approveFailed"));
       // Phase 3 of import-modes refactor (2026-05-25) — approve writes ONLY to
       // bank_transactions. 2026-06-05 — the sent rows are no longer deleted;
       // they stay on the file (right) side highlighted as "imported". So
@@ -997,9 +1007,7 @@ export function StagedReviewSurface({
       const skipped = data.skippedDuplicates ?? 0;
       setToast({
         type: "success",
-        msg: `Sent ${approved} row${approved === 1 ? "" : "s"} to the bank ledger${
-          skipped > 0 ? ` (${skipped} duplicate${skipped === 1 ? "" : "s"} skipped)` : ""
-        } — marked "imported" below. Open the Reconcile tab to categorize.`,
+        msg: t("sent", { count: approved, skipped }),
       });
       loadList();
       reloadBankLedger();
@@ -1021,11 +1029,11 @@ export function StagedReviewSurface({
         /* best-effort — the toast already confirmed the send */
       }
     } catch (e) {
-      setToast({ type: "error", msg: e instanceof Error ? e.message : "Approve failed" });
+      setToast({ type: "error", msg: e instanceof Error ? e.message : t("approveFailed") });
     } finally {
       setActing(false);
     }
-  }, [openId, selected, loadList, reloadBankLedger, loadDetail]);
+  }, [openId, selected, loadList, reloadBankLedger, loadDetail, t]);
 
   const refreshDetail = useCallback(async () => {
     if (!openId) return;
@@ -1069,12 +1077,12 @@ export function StagedReviewSurface({
       });
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data?.error ?? "Rule re-apply failed");
+        throw new Error(data?.error ?? t("reapplyFailed"));
       }
       const rowsTouched = data?.data?.rowsTouched ?? 0;
       setToast({
         type: "success",
-        msg: `${rowsTouched} row${rowsTouched === 1 ? "" : "s"} updated by rules`,
+        msg: t("rowsUpdatedByRules", { count: rowsTouched }),
       });
       setReapplyModalOpen(false);
       // Refetch staged detail so the row table renders the new state
@@ -1085,30 +1093,30 @@ export function StagedReviewSurface({
     } catch (e) {
       setToast({
         type: "error",
-        msg: e instanceof Error ? e.message : "Rule re-apply failed",
+        msg: e instanceof Error ? e.message : t("reapplyFailed"),
       });
     } finally {
       setReapplying(false);
     }
-  }, [openId, refreshDetail]);
+  }, [openId, refreshDetail, t]);
 
   const reject = useCallback(async () => {
     if (!openId) return;
-    if (!confirm("Discard this staged import? The rows will be deleted.")) return;
+    if (!confirm(t("discardConfirm"))) return;
     setActing(true);
     try {
       const res = await fetch(`/api/import/staged/${openId}`, { method: "DELETE" });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || "Reject failed");
-      setToast({ type: "success", msg: "Staged import discarded" });
+      if (!res.ok) throw new Error(data.error || t("rejectFailed"));
+      setToast({ type: "success", msg: t("discarded") });
       closeDetail();
       loadList();
     } catch (e) {
-      setToast({ type: "error", msg: e instanceof Error ? e.message : "Reject failed" });
+      setToast({ type: "error", msg: e instanceof Error ? e.message : t("rejectFailed") });
     } finally {
       setActing(false);
     }
-  }, [openId, closeDetail, loadList]);
+  }, [openId, closeDetail, loadList, t]);
 
   // ─── Render ────────────────────────────────────────────────────────────
 
@@ -1142,7 +1150,7 @@ export function StagedReviewSurface({
           } else {
             setToast({
               type: "error",
-              msg: "This import was loaded directly to the bank ledger — open the Reconcile tab to see its rows.",
+              msg: t("loadedDirectly"),
             });
           }
         }}
@@ -1192,9 +1200,9 @@ export function StagedReviewSurface({
         />
       )}
 
-      {detail && (detail.balanceWarnings?.length ?? 0) > 0 && (
+      {detail && fileWarnings.length > 0 && (
         <BalanceWarningBanner
-          warnings={detail.balanceWarnings ?? []}
+          warnings={fileWarnings}
           currency={
             detail.staged.statementCurrency ??
             detail.reconciliation?.boundAccountCurrency ??
@@ -1209,7 +1217,7 @@ export function StagedReviewSurface({
           duplicate banner). Restores the pre-consolidation rich balance view
           for files that carry no Balance column of their own. */}
       {detail &&
-        (detail.balanceWarnings?.length ?? 0) === 0 &&
+        fileWarnings.length === 0 &&
         bankLedgerWarnings.length > 0 && (
           <BalanceWarningBanner
             warnings={bankLedgerWarnings}
@@ -1222,15 +1230,11 @@ export function StagedReviewSurface({
           <CardContent className="py-2.5 px-3 text-sm flex items-start gap-3">
             <Info className="h-4 w-4 text-sky-700 shrink-0 mt-0.5" />
             <div className="text-sky-900">
-              All {anchorsOnlyHint.totalRows} transaction
-              {anchorsOnlyHint.totalRows === 1 ? "" : "s"} in this file are
-              already in the bank ledger. Clicking <strong>Approve</strong> will
-              still load{" "}
-              <strong>
-                {anchorsOnlyHint.anchorCount} balance anchor
-                {anchorsOnlyHint.anchorCount === 1 ? "" : "s"}
-              </strong>{" "}
-              from this file into the bank-side ledger.
+              {t.rich("anchorsOnly", {
+                rows: anchorsOnlyHint.totalRows,
+                anchors: anchorsOnlyHint.anchorCount,
+                b: (chunks) => <strong>{chunks}</strong>,
+              })}
             </div>
           </CardContent>
         </Card>
@@ -1258,15 +1262,15 @@ export function StagedReviewSurface({
         <Card className="border-sky-300 bg-sky-50/50">
           <CardContent className="py-2 px-3 text-sm flex items-center justify-between gap-3">
             <span>
-              <LinkIcon className="h-3.5 w-3.5 inline mr-1.5" />
-              Pick a transaction on the left pane to link to staged row{" "}
+              <LinkIcon className="h-3.5 w-3.5 inline me-1.5" />
+              {t("pickToLink")}{" "}
               <span className="font-mono">
                 #{detail?.rows.find((r) => r.id === linkMode.stagedRowId)?.rowIndex ?? "?"}
               </span>
             </span>
             <Button size="sm" variant="ghost" onClick={cancelLink}>
-              <XIcon className="h-3.5 w-3.5 mr-1" />
-              Cancel
+              <XIcon className="h-3.5 w-3.5 me-1" />
+              {tc("cancel")}
             </Button>
           </CardContent>
         </Card>
@@ -1276,7 +1280,7 @@ export function StagedReviewSurface({
         {detailLoading ? (
           <Card>
             <CardContent className="py-8 text-sm text-muted-foreground text-center">
-              Loading rows…
+              {t("loadingRows")}
             </CardContent>
           </Card>
         ) : detail && detail.pickerCandidates && detail.staged.headers ? (
@@ -1297,21 +1301,34 @@ export function StagedReviewSurface({
               <MatchStatusLegend />
               <div className="flex items-center gap-2">
                 <span className="text-[11px] text-muted-foreground">
-                  {unmatchedCounts.onlyFile} new · {unmatchedCounts.onlyLedger} only in ledger
+                  {t("unmatchedCounts", { onlyFile: unmatchedCounts.onlyFile, onlyLedger: unmatchedCounts.onlyLedger })}
                 </span>
                 <Button
                   size="sm"
                   variant={showOnlyUnmatched ? "default" : "outline"}
                   onClick={() => setShowOnlyUnmatched((v) => !v)}
                   className="h-7"
-                  title="Hide rows that already have a counterpart on the other side"
+                  title={t("showUnmatchedTitle")}
                 >
-                  {showOnlyUnmatched ? "Showing unmatched only" : "Show only unmatched"}
+                  {showOnlyUnmatched ? t("showingUnmatched") : t("showUnmatched")}
                 </Button>
               </div>
             </div>
+            {/* Above both panes, not inside the file pane: at half width its
+                text was cut off, and it pushed the file's rows out of line
+                with the ledger's. */}
+            <SuggestionsGroup
+              suggestions={displaySuggestions}
+              onAccept={acceptSuggestion}
+              onReject={rejectSuggestion}
+              busyId={
+                busyKey?.startsWith("accept:")
+                  ? busyKey.replace(/^accept:/, "")
+                  : null
+              }
+            />
             <TwoPaneLayout
-              leftLabel="Bank ledger (continuous)"
+              leftLabel={t("bankLedgerLabel")}
             left={
               <BankPane
                 dbRows={visibleBankRows}
@@ -1327,7 +1344,7 @@ export function StagedReviewSurface({
                 unflagDbRow={unflagDbRow}
               />
             }
-            rightLabel="From the file (staged)"
+            rightLabel={t("fileLabel")}
             right={
               <StagedPane
                 stagedImportId={detail.staged.id}
@@ -1343,9 +1360,6 @@ export function StagedReviewSurface({
                 highlightedStagedIds={highlightedStagedIds}
                 matchStatus={panePairing.stagedStatus}
                 anchorsByDate={stagedAnchorsByDate}
-                displaySuggestions={displaySuggestions}
-                acceptSuggestion={acceptSuggestion}
-                rejectSuggestion={rejectSuggestion}
                 busyKey={busyKey}
                 linkMode={linkMode}
                 beginLink={beginLink}

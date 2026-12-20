@@ -50,6 +50,8 @@ const API_GROUPS: ApiGroup[] = [
           { name: "currency", type: "string", required: true, description: "'CAD' or 'USD'" },
           { name: "note", type: "string", required: false, description: "Optional note" },
           { name: "alias", type: "string", required: false, description: "Optional short alias used to match the account when receipts/imports reference it by a non-canonical name (e.g. last 4 digits of a card). Max 64 chars." },
+          { name: "creditLimit", type: "number|null", required: false, description: "Credit limit of a card or credit line, in the account currency (liability accounts)" },
+          { name: "paymentDueDay", type: "number|null", required: false, description: "Day of the month (1-31) the payment is due (liability accounts)" },
         ],
         example: `{ "id": 5, "type": "A", "group": "Banks", "name": "Visa Rewards", "currency": "CAD", "alias": "1234" }`,
       },
@@ -66,6 +68,8 @@ const API_GROUPS: ApiGroup[] = [
           { name: "note", type: "string", required: false, description: "New note" },
           { name: "archived", type: "boolean", required: false, description: "Hide/show in balances and pickers" },
           { name: "alias", type: "string|null", required: false, description: "New alias. Send empty string or null to clear." },
+          { name: "creditLimit", type: "number|null", required: false, description: "Credit limit in the account currency (liability accounts); null removes it" },
+          { name: "paymentDueDay", type: "number|null", required: false, description: "Day of the month (1-31) the payment is due (liability accounts); null removes it" },
         ],
       },
     ],
@@ -414,10 +418,10 @@ function ParamTable({ params, label }: { params: ApiParam[]; label: string }) {
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b border-zinc-200 bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800/50">
-              <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-300">Name</th>
-              <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-300">Type</th>
-              <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-300">Required</th>
-              <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-300">Description</th>
+              <th className="px-3 py-2 text-start font-medium text-zinc-600 dark:text-zinc-300">Name</th>
+              <th className="px-3 py-2 text-start font-medium text-zinc-600 dark:text-zinc-300">Type</th>
+              <th className="px-3 py-2 text-start font-medium text-zinc-600 dark:text-zinc-300">Required</th>
+              <th className="px-3 py-2 text-start font-medium text-zinc-600 dark:text-zinc-300">Description</th>
             </tr>
           </thead>
           <tbody>
@@ -443,7 +447,7 @@ function RouteCard({ route }: { route: ApiRoute }) {
     <div className="rounded-lg border border-zinc-200 dark:border-zinc-700">
       <button
         onClick={() => setOpen(!open)}
-        className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-zinc-50 dark:hover:bg-zinc-800/50"
+        className="flex w-full items-center gap-3 px-4 py-3 text-start hover:bg-zinc-50 dark:hover:bg-zinc-800/50"
       >
         <MethodBadge method={route.method} />
         <code className="flex-1 text-sm font-medium text-zinc-800 dark:text-zinc-200">{route.path}</code>
@@ -519,7 +523,6 @@ const MCP_TOOLS = [
   { name: "add_goal", type: "write", description: "Create a financial goal" },
   { name: "update_goal", type: "write", description: "Update a financial goal" },
   { name: "delete_goal", type: "write", description: "Delete a financial goal" },
-  { name: "add_snapshot", type: "write", description: "Record a net worth snapshot" },
   { name: "add_account", type: "write", description: "Create a new account (optional alias for receipt/import matching)" },
   { name: "update_account", type: "write", description: "Update an account, including its alias" },
   { name: "delete_account", type: "write", description: "Delete an account" },
@@ -679,8 +682,8 @@ npx tsx mcp-server/index.ts
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-zinc-200 bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800/50">
-                      <th className="px-4 py-2 text-left font-medium text-zinc-600 dark:text-zinc-300">Tool</th>
-                      <th className="px-4 py-2 text-left font-medium text-zinc-600 dark:text-zinc-300">Description</th>
+                      <th className="px-4 py-2 text-start font-medium text-zinc-600 dark:text-zinc-300">Tool</th>
+                      <th className="px-4 py-2 text-start font-medium text-zinc-600 dark:text-zinc-300">Description</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -703,8 +706,8 @@ npx tsx mcp-server/index.ts
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-zinc-200 bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800/50">
-                      <th className="px-4 py-2 text-left font-medium text-zinc-600 dark:text-zinc-300">Tool</th>
-                      <th className="px-4 py-2 text-left font-medium text-zinc-600 dark:text-zinc-300">Description</th>
+                      <th className="px-4 py-2 text-start font-medium text-zinc-600 dark:text-zinc-300">Tool</th>
+                      <th className="px-4 py-2 text-start font-medium text-zinc-600 dark:text-zinc-300">Description</th>
                     </tr>
                   </thead>
                   <tbody>

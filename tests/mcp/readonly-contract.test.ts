@@ -53,9 +53,8 @@ const HAS_TEST_DB = /\/[^/]*_test([?#]|$)/.test(DB_URL);
 // import/reconcile tools folded into the union tools (get_reconcile_suggestions,
 // find_duplicate_bank_rows, get_balance_anchors, list_pending_uploads,
 // preview_import, list_staged_imports, get_staged_import, list_staged_transactions).
-// This test enumerates the REGISTERED read-only surface. Bump this when a read
-// tool is added AND add its contract-table entry; the count is a tripwire.
-const EXPECTED_READONLY_COUNT = 35;
+// Includes two additional household subscription reads.
+const EXPECTED_READONLY_COUNT = 38;
 
 /**
  * A single MCP `content` response. Every handler returns `{ content: [{ type,
@@ -204,6 +203,28 @@ const CONTRACT: Record<string, Entry> = {
 
   // ── Help ──
   finlynq_help: { assert: (d) => expect(isObj(d) || Array.isArray(d)).toBe(true) },
+
+  // ── Guidance (FINLYNQ-219) — the index of guides + the user's notes ──
+  get_guidance: {
+    assert: (d) => {
+      expect(isObj(d)).toBe(true);
+      expect(Array.isArray((d as { guides?: unknown }).guides)).toBe(true);
+    },
+  },
+
+  // ── Saved reports / Transactions views (GH #427) ──
+  get_category_attributes: {
+    assert: (d) => {
+      expect(isObj(d)).toBe(true);
+      expect(Array.isArray((d as { attributes?: unknown }).attributes)).toBe(true);
+    },
+  },
+  get_saved_views: {
+    assert: (d) => {
+      expect(isObj(d)).toBe(true);
+      expect(Array.isArray((d as { views?: unknown }).views)).toBe(true);
+    },
+  },
 };
 
 // ─── Register tools against a mock server + enumerate read-only set ───────────

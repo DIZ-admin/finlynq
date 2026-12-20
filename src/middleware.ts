@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { getRequestOrigins } from "@/lib/request-origins";
+import { PATHNAME_HEADER } from "@/lib/i18n/scope";
 
 /**
  * Allowed origins for managed (hosted) mode.
@@ -109,6 +110,15 @@ const CSRF_BYPASS_PATHS = new Set([
   "/api/auth/password-reset/request",
   "/api/auth/password-reset/confirm",
   "/api/auth/verify-email",
+  // GH #506 — the second step of a two-factor sign-in. It authenticates with
+  // the pending token in the BODY (issued only after a correct password), not
+  // the session cookie, exactly like login. Without this the phone app, which
+  // sends no Origin, was refused whenever its cookie jar still held an old
+  // session cookie.
+  "/api/auth/mfa/verify",
+  // GH #501 — passkey sign-in. Authenticates with the signed WebAuthn
+  // assertion in the body (challenge-bound, origin-checked), not the cookie.
+  "/api/auth/passkey/login",
 ]);
 
 /**
@@ -290,6 +300,10 @@ export function middleware(request: NextRequest) {
   const nonce = generateNonce();
   const requestHeaders = new Headers(request.headers);
   requestHeaders.set("x-nonce", nonce);
+  // The request path, for the root layout's locale resolution (pages outside
+  // the app always render English; see src/lib/i18n/scope.ts). Always
+  // overwritten here, so a client can't supply its own.
+  requestHeaders.set(PATHNAME_HEADER, request.nextUrl.pathname);
 
   const response = NextResponse.next({
     request: {

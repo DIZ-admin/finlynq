@@ -365,8 +365,11 @@ describe("every surface applies the loan's own schedule (static wiring)", () => 
       for (const q of scheduleSelects) {
         expect(q, `${file}: ${q.slice(0, 60)}`).toContain("manual_schedule");
         expect(q, `${file}: ${q.slice(0, 60)}`).toContain("interest_overrides");
+        expect(q, `${file}: ${q.slice(0, 60)}`).toContain("payment_overrides");
         expect(q, `${file}: ${q.slice(0, 60)}`).toContain("interest_method");
         expect(q, `${file}: ${q.slice(0, 60)}`).toContain("interest_amount");
+        // GH #479: the exact number of payments travels with the other schedule settings.
+        expect(q, `${file}: ${q.slice(0, 60)}`).toContain("payment_count");
       }
     }
   });

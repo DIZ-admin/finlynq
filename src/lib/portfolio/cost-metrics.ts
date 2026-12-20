@@ -9,6 +9,8 @@
  * lot allocation. They all call `costMetrics` now.
  */
 
+import { isDustQuantity } from "./dust";
+
 /** Buy/sell tallies of one holding, as the aggregators already produce them. */
 export type TradeTallies = {
   buyQty: number;
@@ -20,7 +22,14 @@ export type TradeTallies = {
 };
 
 /** What the lots say about one holding: shares still held, their cost, and gains realized so far. */
-export type LotCost = { qty: number; costBasis: number; realizedGain: number };
+export type LotCost = {
+  qty: number;
+  costBasis: number;
+  realizedGain: number;
+  /** Cost of the lots still held in the reporting currency, each lot at the
+   *  rate on its own open date. Present only when the loader was asked for it. */
+  costBasisReporting?: number;
+};
 
 export type CostMetrics = {
   avgCost: number | null;
@@ -70,7 +79,13 @@ export function costMetrics(t: TradeTallies, lot?: LotCost): CostMetrics {
  */
 export function lotCostInCurrency(lot: LotCost, rate: number): LotCost {
   if (rate === 1) return lot;
-  return { qty: lot.qty, costBasis: lot.costBasis * rate, realizedGain: lot.realizedGain * rate };
+  // The reporting-currency cost does not depend on the holding's currency.
+  return {
+    qty: lot.qty,
+    costBasis: lot.costBasis * rate,
+    realizedGain: lot.realizedGain * rate,
+    costBasisReporting: lot.costBasisReporting,
+  };
 }
 
 /**
@@ -92,4 +107,21 @@ export function combineLotCost(
     out.realizedGain += lot.realizedGain;
   }
   return out;
+}
+
+/**
+ * A rounding leftover is a closed position (rule in `dust.ts`, the same one
+ * the Portfolio page applies): quantity 0, no cost basis, no average cost.
+ * Realized gain is a flow and stays as computed. The MCP tools have no live
+ * price, so the average purchase price stands in for the value test.
+ */
+export function closeDustPosition(
+  netQty: number,
+  metrics: CostMetrics,
+  avgPurchasePrice: number | null,
+): CostMetrics & { remainingQty: number } {
+  const dust = netQty !== 0 && isDustQuantity(netQty, { price: metrics.avgCost ?? avgPurchasePrice });
+  return dust
+    ? { ...metrics, avgCost: null, costBasis: null, remainingQty: 0 }
+    : { ...metrics, remainingQty: netQty };
 }

@@ -13,6 +13,8 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
+import { useTranslations } from "next-intl";
+import { useReturnTo } from "@/lib/hooks/useReturnTo";
 import Link from "next/link";
 import {
   Card,
@@ -23,6 +25,7 @@ import {
 } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { TagInput } from "@/components/ui/tag-input";
 import { Label } from "@/components/ui/label";
 import {
   Select,
@@ -41,9 +44,16 @@ import { buildTxDrillUrl } from "@/lib/transactions/drill-url";
 import { usePortfolioFormData } from "@/lib/hooks/usePortfolioFormData";
 import { useAccountHoldingSelection } from "@/lib/hooks/useAccountHoldingSelection";
 import { useSeedAccountFromParam } from "@/lib/hooks/useSeedAccountFromParam";
+import { useBankRowPrefill } from "@/lib/hooks/useBankRowPrefill";
+import { amountInputValue } from "@/lib/currency";
+import { intlTag, ltrIsolate } from "@/lib/i18n/format-locale";
 
 export default function SellForm() {
   const router = useRouter();
+  const t = useTranslations("portfolioForms");
+  const tc = useTranslations("common");
+  // GH #512 — Cancel / Save go back to the list this was opened from.
+  const returnTo = useReturnTo();
   const { editId, isEdit } = useEditId();
 
   const { accounts, holdings, loading, loadError, editData } =
@@ -93,6 +103,17 @@ export default function SellForm() {
 
   const { investmentAccounts, selectedAccount, accountHoldings } =
     useAccountHoldingSelection(accounts, holdings, accountId);
+
+  // GH #488 — opened from Reconcile → Create on a bank row: start from that
+  // row's date, amount and payee, and link the saved entry back to it.
+  const bankRow = useBankRowPrefill({
+    isEdit,
+    apply: (row) => {
+      setDate(row.date);
+      if (row.payee) setPayee(row.payee);
+      setTotalProceeds(amountInputValue(Math.abs(row.amount), row.currency));
+    },
+  });
 
   // FINLYNQ-227 — pre-select the investment account from `?account=<id>`.
   useSeedAccountFromParam({
@@ -151,19 +172,19 @@ export default function SellForm() {
 
   function validate(): boolean {
     const e: Record<string, string> = {};
-    if (!accountId) e.accountId = "Pick an account";
-    if (!holdingId) e.holdingId = "Pick a holding";
+    if (!accountId) e.accountId = t("validation.pickAccount");
+    if (!holdingId) e.holdingId = t("validation.pickHolding");
     const qtyNum = useLotPicker ? lotSelectionTotal : parseFloat(qty);
     if (useLotPicker) {
-      if (!(qtyNum > 0)) e.qty = "Pick at least one lot with qty > 0";
+      if (!(qtyNum > 0)) e.qty = t("sell.pickLot");
     } else {
       if (!qty || Number.isNaN(qtyNum) || qtyNum <= 0)
-        e.qty = "Quantity must be > 0";
+        e.qty = t("validation.quantityPositive");
     }
     const proceedsNum = parseFloat(totalProceeds);
     if (!totalProceeds || Number.isNaN(proceedsNum) || proceedsNum <= 0)
-      e.totalProceeds = "Total proceeds must be > 0";
-    if (!date) e.date = "Pick a date";
+      e.totalProceeds = t("sell.totalProceedsPositive");
+    if (!date) e.date = t("validation.pickDate");
     setErrors(e);
     return Object.keys(e).length === 0;
   }
@@ -183,7 +204,9 @@ export default function SellForm() {
     if (!validate()) return;
     if (cashSleeveMissing) {
       setSubmitError(
-        `No ${selectedHolding?.currency} cash sleeve exists in this account.`,
+        t("errors.noCashSleeve", {
+          currency: ltrIsolate(selectedHolding?.currency ?? ""),
+        }),
       );
       return;
     }
@@ -238,7 +261,7 @@ export default function SellForm() {
         } = await res.json().catch(() => ({}));
         if (data.code === "cash_sleeve_not_found") {
           setSubmitError(
-            `No ${data.currency ?? selectedHolding?.currency ?? ""} cash sleeve exists in this account. Create one via the account's Cash sleeves panel first.`,
+            t("errors.noCashSleeveCreate", { currency: ltrIsolate(data.currency ?? selectedHolding?.currency ?? "") }),
           );
         } else if (data.code === "portfolio_edit_blocked") {
           setBlockingClosureTxIds(
@@ -249,16 +272,17 @@ export default function SellForm() {
               : [],
           );
           setSubmitError(
-            data.error ?? "Edit blocked — dependent transactions exist",
+            data.error ?? t("errors.editBlocked"),
           );
         } else {
-          setSubmitError(data.error ?? `Save failed (${res.status})`);
+          setSubmitError(data.error ?? t("errors.saveFailedStatus", { status: res.status }));
         }
         return;
       }
-      router.push("/transactions");
+      // GH #488: opened from a bank row → link the new entry to it and go back.
+      router.push(await bankRow.finish(res));
     } catch (err: unknown) {
-      setSubmitError(err instanceof Error ? err.message : "Save failed");
+      setSubmitError(err instanceof Error ? err.message : t("errors.saveFailed"));
     } finally {
       setSubmitting(false);
     }
@@ -268,7 +292,7 @@ export default function SellForm() {
     return (
       <Card>
         <CardContent className="py-8 text-sm text-muted-foreground">
-          Loading…
+          {tc("loading")}
         </CardContent>
       </Card>
     );
@@ -286,15 +310,14 @@ export default function SellForm() {
     return (
       <Card>
         <CardHeader>
-          <CardTitle>No investment accounts</CardTitle>
+          <CardTitle>{t("common.noInvestmentAccounts")}</CardTitle>
           <CardDescription>
-            Sell operations require an investment account. Mark one of your
-            accounts as an investment account first.
+            {t("sell.noAccountsDescription")}
           </CardDescription>
         </CardHeader>
         <CardContent>
           <Link href="/accounts" className="text-sm text-primary underline">
-            Go to Accounts →
+            {t("common.goToAccounts")} <span className="inline-block rtl-mirror">→</span>
           </Link>
         </CardContent>
       </Card>
@@ -312,17 +335,17 @@ export default function SellForm() {
     <>
     <Card>
       <CardHeader>
-        <CardTitle>{isEdit ? "Edit Sell" : "Sell"}</CardTitle>
+        <CardTitle>{isEdit ? t("sell.editTitle") : t("sell.title")}</CardTitle>
         <CardDescription>
-          Realize gains on a holding. Proceeds land in the matching{" "}
-          {selectedHolding?.currency ?? "<currency>"} cash sleeve. FIFO by default
-          — toggle the lot picker to choose specific lots.
+          {t("sell.description", {
+            currency: selectedHolding ? ltrIsolate(selectedHolding.currency) : t("common.currencyPlaceholder"),
+          })}
         </CardDescription>
       </CardHeader>
       <CardContent>
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="space-y-1.5">
-            <Label>Account</Label>
+            <Label>{t("fields.account")}</Label>
             <Select
               items={accountLabelById}
               value={accountId}
@@ -334,12 +357,12 @@ export default function SellForm() {
               }}
             >
               <SelectTrigger className="w-full">
-                <SelectValue placeholder="Pick an investment account" />
+                <SelectValue placeholder={t("placeholders.pickInvestmentAccount")} />
               </SelectTrigger>
               <SelectContent alignItemWithTrigger={false} side="bottom">
                 {investmentAccounts.map((a) => (
                   <SelectItem key={a.id} value={String(a.id)}>
-                    {a.name ?? `#${a.id}`} ({a.currency})
+                    <bdi>{a.name ?? `#${a.id}`}</bdi> ({a.currency})
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -350,7 +373,7 @@ export default function SellForm() {
           </div>
 
           <div className="space-y-1.5">
-            <Label>Holding</Label>
+            <Label>{t("fields.holding")}</Label>
             <Select
               items={holdingLabelById}
               value={holdingId}
@@ -365,9 +388,9 @@ export default function SellForm() {
                   placeholder={
                     selectedAccount
                       ? accountHoldings.length === 0
-                        ? "No non-cash holdings in this account"
-                        : "Pick a holding"
-                      : "Pick an account first"
+                        ? t("placeholders.noNonCashHoldingsInAccount")
+                        : t("placeholders.pickHolding")
+                      : t("placeholders.pickAccountFirst")
                   }
                 />
               </SelectTrigger>
@@ -375,7 +398,7 @@ export default function SellForm() {
                 {accountHoldings.map((h) => (
                   <SelectItem key={h.id} value={String(h.id)}>
                     {h.symbol ? `${h.symbol} — ` : ""}
-                    {h.name ?? `#${h.id}`} ({h.currency})
+                    <bdi>{h.name ?? `#${h.id}`}</bdi> ({h.currency})
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -385,32 +408,34 @@ export default function SellForm() {
             )}
             {selectedHolding && (
               <p className="text-xs text-muted-foreground">
-                Currently holding {Number(selectedHolding.currentShares ?? 0).toLocaleString()} shares.
+                {t("common.currentlyHolding", { shares: Number(selectedHolding.currentShares ?? 0).toLocaleString(intlTag(null)) })}
               </p>
             )}
           </div>
 
           {cashSleeveMissing && (
             <div className="rounded-md border border-destructive/50 bg-destructive/5 px-3 py-2 text-xs text-destructive">
-              No {selectedHolding?.currency} cash sleeve exists in this account.
-              Create one in the{" "}
-              <Link
-                href={`/accounts/${selectedAccount?.id ?? ""}`}
-                className="underline"
-              >
-                account page
-              </Link>{" "}
-              first.
+              {t.rich("common.cashSleeveMissing", {
+                currency: ltrIsolate(selectedHolding?.currency ?? ""),
+                link: (chunks) => (
+                  <Link
+                    href={`/accounts/${selectedAccount?.id ?? ""}`}
+                    className="underline"
+                  >
+                    {chunks}
+                  </Link>
+                ),
+              })}
             </div>
           )}
 
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1.5">
               <Label>
-                Quantity to sell
+                {t("sell.quantityToSell")}
                 {useLotPicker && (
-                  <span className="text-muted-foreground text-xs ml-1.5">
-                    (sum of selected lots)
+                  <span className="text-muted-foreground text-xs ms-1.5">
+                    {t("sell.sumOfSelectedLots")}
                   </span>
                 )}
               </Label>
@@ -430,7 +455,7 @@ export default function SellForm() {
             </div>
             <div className="space-y-1.5">
               <Label>
-                Total proceeds{" "}
+                {t("fields.totalProceeds")}{" "}
                 {selectedHolding ? (
                   <span className="text-muted-foreground text-xs">
                     ({selectedHolding.currency})
@@ -452,7 +477,7 @@ export default function SellForm() {
           </div>
 
           <div className="space-y-1.5">
-            <Label>Date</Label>
+            <Label>{t("fields.date")}</Label>
             <Input
               type="date"
               value={date}
@@ -465,11 +490,13 @@ export default function SellForm() {
 
           {showPreview && selectedHolding && (
             <div className="rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-              Will credit the {selectedHolding.currency} cash sleeve by{" "}
-              <span className="font-mono text-foreground">
-                {formatCurrency(proceedsNum, selectedHolding.currency)}
-              </span>
-              .
+              {t.rich("sell.preview", {
+                currency: ltrIsolate(selectedHolding.currency),
+                value: formatCurrency(proceedsNum, selectedHolding.currency),
+                amount: (chunks) => (
+                  <span className="font-mono text-foreground">{chunks}</span>
+                ),
+              })}
             </div>
           )}
 
@@ -485,7 +512,7 @@ export default function SellForm() {
                   }}
                   className="h-3.5 w-3.5"
                 />
-                <span>Choose specific lots (advanced)</span>
+                <span>{t("sell.chooseLots")}</span>
               </label>
               {useLotPicker && (
                 <LotPicker
@@ -500,20 +527,20 @@ export default function SellForm() {
 
           <div className="space-y-1.5">
             <Label>
-              Payee{" "}
-              <span className="text-muted-foreground text-xs">(optional)</span>
+              {t("fields.payee")}{" "}
+              <span className="text-muted-foreground text-xs">{t("fields.optional")}</span>
             </Label>
             <Input
               value={payee}
               onChange={(e) => setPayee(e.target.value)}
-              placeholder="Broker name"
+              placeholder={t("placeholders.brokerName")}
             />
           </div>
 
           <div className="space-y-1.5">
             <Label>
-              Note{" "}
-              <span className="text-muted-foreground text-xs">(optional)</span>
+              {t("fields.note")}{" "}
+              <span className="text-muted-foreground text-xs">{t("fields.optional")}</span>
             </Label>
             <Input
               value={note}
@@ -524,13 +551,13 @@ export default function SellForm() {
 
           <div className="space-y-1.5">
             <Label>
-              Tags{" "}
-              <span className="text-muted-foreground text-xs">(optional)</span>
+              {t("fields.tags")}{" "}
+              <span className="text-muted-foreground text-xs">{t("fields.optional")}</span>
             </Label>
-            <Input
+            <TagInput
               value={tags}
-              onChange={(e) => setTags(e.target.value)}
-              placeholder="tag1, tag2"
+              onValueChange={setTags}
+              placeholder={t("placeholders.tags")}
             />
           </div>
 
@@ -541,7 +568,7 @@ export default function SellForm() {
           {blockingClosureTxIds.length > 0 && (
             <div className="rounded-md border border-amber-300/60 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-800/60 p-3 text-xs">
               <p className="font-medium text-amber-900 dark:text-amber-200 mb-1.5">
-                Delete these dependent transactions first:
+                {t("common.deleteDependentFirst")}
               </p>
               <ul className="space-y-1">
                 {blockingClosureTxIds.map((id) => (
@@ -550,7 +577,7 @@ export default function SellForm() {
                       href={buildTxDrillUrl({ id: String(id) })}
                       className="text-amber-700 dark:text-amber-300 underline hover:no-underline"
                     >
-                      Transaction #{id}
+                      {t("common.transactionNumber", { id })}
                     </Link>
                   </li>
                 ))}
@@ -563,10 +590,10 @@ export default function SellForm() {
               type="button"
               variant="outline"
               className="flex-1"
-              onClick={() => router.push("/portfolio/new")}
+              onClick={() => router.push(returnTo ?? "/portfolio/new")}
               disabled={submitting}
             >
-              Cancel
+              {tc("cancel")}
             </Button>
             <Button
               type="submit"
@@ -575,11 +602,11 @@ export default function SellForm() {
             >
               {submitting
                 ? isEdit
-                  ? "Saving…"
-                  : "Recording…"
+                  ? tc("saving")
+                  : t("common.recording")
                 : isEdit
-                  ? "Save edit"
-                  : "Record sell"}
+                  ? t("common.saveEdit")
+                  : t("sell.submit")}
             </Button>
           </div>
         </form>
@@ -590,21 +617,24 @@ export default function SellForm() {
       <ConfirmDialog
         open={oversellConfirmOpen}
         onOpenChange={setOversellConfirmOpen}
-        title="Sell more than you hold?"
+        title={t("sell.oversell.title")}
         description={
           <>
-            This will open a short position of{" "}
-            <span className="font-medium text-foreground">
-              {shortUnits.toLocaleString()}
-            </span>{" "}
-            {selectedHolding?.symbol ?? "units"} (you hold{" "}
-            {heldQty.toLocaleString()}, selling{" "}
-            {effectiveSellQty.toLocaleString()}). Short positions are supported —
-            continue?
+            {t.rich("sell.oversell.description", {
+              short: shortUnits.toLocaleString(intlTag(null)),
+              symbol: selectedHolding?.symbol != null
+                ? ltrIsolate(selectedHolding.symbol)
+                : t("sell.oversell.units"),
+              held: heldQty.toLocaleString(intlTag(null)),
+              selling: effectiveSellQty.toLocaleString(intlTag(null)),
+              b: (chunks) => (
+                <span className="font-medium text-foreground">{chunks}</span>
+              ),
+            })}
           </>
         }
-        confirmLabel="Open short & sell"
-        cancelLabel="Cancel"
+        confirmLabel={t("sell.oversell.confirm")}
+        cancelLabel={tc("cancel")}
         onConfirm={() => {
           setOversellConfirmOpen(false);
           void performSubmit();

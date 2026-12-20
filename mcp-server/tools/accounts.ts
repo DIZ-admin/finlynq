@@ -45,6 +45,26 @@ import {
   getAccountDeleteBlockers,
   accountDeleteBlockedMessage,
 } from "../../src/lib/accounts/delete-blockers";
+import { isPgErrorCode, pgErrorConstraint } from "../../src/lib/db-utils";
+import { MAX_REASONABLE_AMOUNT } from "../../src/lib/utils/number";
+
+/**
+ * Account names are unique per user (`accounts_user_name_lookup_uniq` over the
+ * name_lookup HMAC). The add/update ops pre-check the lookup, but a concurrent
+ * add or a rename that races past the pre-check still trips the index, and the
+ * SDK would surface Drizzle's raw "Failed query: insert into \"accounts\" …" as
+ * the tool error. Mirrors the REST route's `duplicateNameResponse`. Returns
+ * null for anything else so the caller rethrows.
+ */
+function duplicateAccountNameError(error: unknown, name: string): string | null {
+  if (!isPgErrorCode(error, "23505")) return null;
+  const constraint = pgErrorConstraint(error);
+  if (constraint && constraint !== "accounts_user_name_lookup_uniq") return null;
+  return `Account "${name}" already exists. Pick a different name.`;
+}
+
+const CREDIT_LIMIT_LIABILITY_ONLY = "A credit limit only applies to a liability account (type 'L').";
+const PAYMENT_DUE_DAY_LIABILITY_ONLY = "A payment due day only applies to a liability account (type 'L').";
 
 type ToolResult = { content: Array<{ type: "text"; text: string }> };
 
@@ -60,8 +80,12 @@ export function registerAccountsTools(server: McpServer, ctx: PgToolContext) {
     isInvestment?: boolean;
     note?: string;
     alias?: string;
+    credit_limit?: number;
+    payment_due_day?: number;
   }): Promise<ToolResult> {
-    const { name, type, group, currency, isInvestment, note, alias } = args;
+    const { name, type, group, currency, isInvestment, note, alias, credit_limit, payment_due_day } = args;
+    if (credit_limit != null && type !== "L") return err(CREDIT_LIMIT_LIABILITY_ONLY);
+    if (payment_due_day != null && type !== "L") return err(PAYMENT_DUE_DAY_LIABILITY_ONLY);
     // Stream D Phase 4 — plaintext name dropped; lookup-only collision check.
     const lookup = dek ? nameLookup(dek, name) : null;
     if (!lookup) return err("Cannot create account without an unlocked DEK (Stream D Phase 4).");
@@ -85,17 +109,25 @@ export function registerAccountsTools(server: McpServer, ctx: PgToolContext) {
     // (USD terminal fallback) — never a hardcoded "CAD". explicit param wins.
     const resolvedCurrency = await resolveReportingCurrency(db, userId, currency);
     // Stream D Phase 4 — plaintext name/alias columns dropped.
-    const result = await q(db, sql`
-      INSERT INTO accounts (
-        user_id, type, "group", currency, is_investment, note,
-        name_ct, name_lookup, alias_ct, alias_lookup
-      )
-      VALUES (
-        ${userId}, ${type}, ${resolvedGroup}, ${resolvedCurrency}, ${isInvestment ?? false}, ${encNote(note)},
-        ${nameEnc.ct}, ${nameEnc.lookup}, ${aliasEnc.ct}, ${aliasEnc.lookup}
-      )
-      RETURNING id
-    `);
+    let result: Row[];
+    try {
+      result = await q(db, sql`
+        INSERT INTO accounts (
+          user_id, type, "group", currency, is_investment, note,
+          name_ct, name_lookup, alias_ct, alias_lookup, credit_limit, payment_due_day
+        )
+        VALUES (
+          ${userId}, ${type}, ${resolvedGroup}, ${resolvedCurrency}, ${isInvestment ?? false}, ${encNote(note)},
+          ${nameEnc.ct}, ${nameEnc.lookup}, ${aliasEnc.ct}, ${aliasEnc.lookup}, ${credit_limit ?? null}, ${payment_due_day ?? null}
+        )
+        RETURNING id
+      `);
+    } catch (e) {
+      // Race backstop for the pre-check above (two concurrent adds of one name).
+      const duplicate = duplicateAccountNameError(e, name);
+      if (duplicate) return err(duplicate);
+      throw e;
+    }
 
     return text({ success: true, data: { accountId: result[0]?.id, message: `Account "${name}" created (${type === "A" ? "asset" : "liability"}, ${resolvedCurrency})${aliasValue ? `, alias "${aliasValue}"` : ""}` } });
   }
@@ -111,8 +143,11 @@ export function registerAccountsTools(server: McpServer, ctx: PgToolContext) {
     isInvestment?: boolean;
     note?: string;
     alias?: string;
+    emergency_fund?: "auto" | "include" | "exclude";
+    credit_limit?: number | null;
+    payment_due_day?: number | null;
   }): Promise<ToolResult> {
-    const { accountId, account, name, type, group, currency, isInvestment, note, alias } = args;
+    const { accountId, account, name, type, group, currency, isInvestment, note, alias, emergency_fund, credit_limit, payment_due_day } = args;
     if (accountId == null && (account == null || account === "")) {
       return err("Pass `accountId` (numeric) or `account` (name/alias) to identify the account.");
     }
@@ -171,6 +206,13 @@ export function registerAccountsTools(server: McpServer, ctx: PgToolContext) {
     const updates: ReturnType<typeof sql>[] = [];
     if (name !== undefined) {
       if (!dek) return err("Cannot rename account without an unlocked DEK (Stream D Phase 4).");
+      // Unique-name clash check via the name_lookup HMAC (mirrors opAdd and
+      // manage_categories op:rename). Without it a rename onto an existing name
+      // escaped as a raw 23505 from the UPDATE below.
+      const clash = await q(db, sql`
+        SELECT id FROM accounts WHERE user_id = ${userId} AND name_lookup = ${nameLookup(dek, name)} AND id <> ${acct.id}
+      `);
+      if (clash.length) return err(`Account "${name}" already exists (id: ${Number(clash[0].id)}). Pick a different name.`);
       const n = encryptName(dek, name);
       updates.push(sql`name_ct = ${n.ct}`, sql`name_lookup = ${n.lookup}`);
     }
@@ -186,11 +228,39 @@ export function registerAccountsTools(server: McpServer, ctx: PgToolContext) {
       const a = encryptName(dek, aliasValue);
       updates.push(sql`alias_ct = ${a.ct}`, sql`alias_lookup = ${a.lookup}`);
     }
+    // GH #477: counts toward the Financial Health emergency fund.
+    if (emergency_fund !== undefined) {
+      updates.push(sql`emergency_fund = ${emergency_fund === "include" ? true : emergency_fund === "exclude" ? false : null}`);
+    }
+    // GH #493: in the account's currency; null clears it.
+    if (credit_limit !== undefined) {
+      if (credit_limit != null) {
+        const current = type ?? (await q(db, sql`SELECT type FROM accounts WHERE id = ${acct.id} AND user_id = ${userId}`))[0]?.type;
+        if (current !== "L") return err(CREDIT_LIMIT_LIABILITY_ONLY);
+      }
+      updates.push(sql`credit_limit = ${credit_limit}`);
+    }
+    // GH #510: day of the month the payment is due; null clears it.
+    if (payment_due_day !== undefined) {
+      if (payment_due_day != null) {
+        const current = type ?? (await q(db, sql`SELECT type FROM accounts WHERE id = ${acct.id} AND user_id = ${userId}`))[0]?.type;
+        if (current !== "L") return err(PAYMENT_DUE_DAY_LIABILITY_ONLY);
+      }
+      updates.push(sql`payment_due_day = ${payment_due_day}`);
+    }
     if (!updates.length) return err("No fields to update");
 
-    const result = await db.execute(
-      sql`UPDATE accounts SET ${sql.join(updates, sql`, `)} WHERE id = ${acct.id} AND user_id = ${userId}`
-    );
+    let result: unknown;
+    try {
+      result = await db.execute(
+        sql`UPDATE accounts SET ${sql.join(updates, sql`, `)} WHERE id = ${acct.id} AND user_id = ${userId}`
+      );
+    } catch (e) {
+      // Race backstop for the clash check above.
+      const duplicate = name !== undefined ? duplicateAccountNameError(e, name) : null;
+      if (duplicate) return err(duplicate);
+      throw e;
+    }
     // pg returns { rowCount }; some drivers expose it differently. If the update
     // touched 0 rows the ownership check in WHERE failed (e.g. race with delete).
     const affected =
@@ -423,6 +493,8 @@ export function registerAccountsTools(server: McpServer, ctx: PgToolContext) {
         isInvestment: z.boolean().optional().describe("Set true for a brokerage/investment account. Required for canonical deposit/buy/sell/dividend/withdrawal flows; defaults false."),
         note: z.string().optional().describe("Optional note"),
         alias: z.string().max(64).optional().describe("Optional short alias used to match the account when receipts or imports reference it by a non-canonical name (e.g. last 4 digits of a card, or a receipt label)."),
+        credit_limit: z.number().positive().max(MAX_REASONABLE_AMOUNT).optional().describe("Credit limit of a card or credit line, in the account's currency. Liability accounts only."),
+        payment_due_day: z.number().int().min(1).max(31).optional().describe("Day of the month (1-31) the card's payment is due. Liability accounts only."),
       }),
       z.object({
         op: z.literal("update"),
@@ -435,6 +507,9 @@ export function registerAccountsTools(server: McpServer, ctx: PgToolContext) {
         isInvestment: z.boolean().optional().describe("Enable or disable the investment-account flag. Use accountId for an exact, idempotent update."),
         note: z.string().optional().describe("New note"),
         alias: z.string().max(64).optional().describe("New alias — short shorthand used to match receipts/imports. Pass an empty string to clear."),
+        emergency_fund: z.enum(["auto", "include", "exclude"]).optional().describe("Whether the account counts toward the emergency fund in the financial health score: 'include' (also an investment account, at market value), 'exclude', or 'auto' (bank, cash and savings accounts that are not investment accounts)."),
+        credit_limit: z.number().positive().max(MAX_REASONABLE_AMOUNT).nullable().optional().describe("Credit limit of a card or credit line, in the account's currency; null removes it. Liability accounts only. get_account_balances then returns available credit and % used."),
+        payment_due_day: z.number().int().min(1).max(31).nullable().optional().describe("Day of the month (1-31) the card's payment is due; null removes it. Liability accounts only. get_account_balances then returns the next due date."),
       }),
       z.object({
         op: z.literal("delete"),

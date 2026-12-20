@@ -25,9 +25,16 @@
  */
 
 import { db, schema } from "@/db";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, lt, sql } from "drizzle-orm";
 import { getHoldingsValueByAccount } from "@/lib/holdings-value";
 import { getLatestFxRate } from "@/lib/fx-service";
+import { dayBefore, normalizeProgressMode, type GoalProgressMode } from "@/lib/goals/progress-mode";
+import {
+  allocatedValue,
+  linkClaim,
+  type GoalAllocation,
+  type GoalAllocationKind,
+} from "@/lib/goals/allocation";
 
 export type GoalProgressInput = {
   id: number;
@@ -37,14 +44,58 @@ export type GoalProgressInput = {
   targetAmount: number;
   deadline: string | null;
   accountIds: number[];
+  /** GH #423: 'balance' (default) or 'growth' since `startDate`. */
+  progressMode?: string | null;
+  /** Growth goals only: the first day counted (YYYY-MM-DD). */
+  startDate?: string | null;
+  /**
+   * GH #462: how much of each linked account this goal counts, keyed by
+   * account id. A missing key or null = the whole account (every goal before
+   * this). See lib/goals/allocation.ts.
+   */
+  allocations?: Readonly<Record<number, GoalAllocation | null>>;
+};
+
+/** GH #462: one linked account's part in a goal. */
+export type GoalLinkProgress = {
+  accountId: number;
+  allocationKind: GoalAllocationKind | null;
+  allocationValue: number | null;
+  /**
+   * False when the allocation is stored but not used: a liability linked to a
+   * balance-mode debt_payoff goal counts the whole debt (the goal measures
+   * what is still owed; part of a debt is not a meaningful "paid off" share).
+   */
+  allocationApplied: boolean;
+  /** What this link counts toward the goal, goal currency. */
+  countedAmount: number;
+  accountCurrency: string;
+  accountIsLiability: boolean;
+  /** The account's balance now, account currency. */
+  accountBalance: number;
+  /** What this link claims of the account (allocation.ts `linkClaim`), account currency. */
+  claim: number;
+  /** Percent of the account this link claims, or null (amount / growth links). */
+  claimPercent: number | null;
 };
 
 export type GoalProgressOutput = {
   goalId: number;
+  /** Balance goals: the linked balance. Growth goals: growth since the start date (can be negative). */
   currentAmount: number;
   progress: number;
   remaining: number;
   monthlyNeeded: number;
+  progressMode: GoalProgressMode;
+  /**
+   * The linked accounts' WHOLE balance now, in the goal currency (= currentAmount
+   * for a balance goal with no allocations; GH #462 allocations count part of it).
+   */
+  balanceNow: number;
+  /** Growth goals: the whole linked balance at the end of the day before the start date. Null for balance goals. */
+  startAmount: number | null;
+  /** GH #462: per linked account, what it counts and what it claims. */
+  links: GoalLinkProgress[];
 };
 
 /**
@@ -124,6 +175,46 @@ export async function computeGoalProgress(
     }
   }
 
+  // GH #423 — growth goals also need each linked account's balance at the end
+  // of the day before their start date. Same basis as "now": ledger sum for a
+  // cash account, holdings valued at that date for an investment account. One
+  // pass per distinct start date (most users have one or two).
+  const startBalances = new Map<string, Map<number, number>>(); // startDate -> accountId -> value
+  const growthGoals = goals.filter(
+    (g) => normalizeProgressMode(g.progressMode) === "growth" && g.startDate,
+  );
+  for (const startDate of new Set(growthGoals.map((g) => g.startDate as string))) {
+    const ids = Array.from(
+      new Set(growthGoals.filter((g) => g.startDate === startDate).flatMap((g) => g.accountIds)),
+    );
+    const byAccount = new Map<number, number>();
+    const cashIds = ids.filter((id) => accountMeta.get(id) && !accountMeta.get(id)!.isInvestment);
+    if (cashIds.length > 0) {
+      const rows = await db
+        .select({
+          accountId: schema.transactions.accountId,
+          total: sql<number>`COALESCE(SUM(${schema.transactions.amount}), 0)::float8`,
+        })
+        .from(schema.transactions)
+        .where(
+          and(
+            eq(schema.transactions.userId, userId),
+            inArray(schema.transactions.accountId, cashIds),
+            lt(schema.transactions.date, startDate),
+          ),
+        )
+        .groupBy(schema.transactions.accountId);
+      for (const r of rows) if (r.accountId != null) byAccount.set(r.accountId, Number(r.total ?? 0));
+    }
+    if (ids.some((id) => accountMeta.get(id)?.isInvestment)) {
+      const atStart = await getHoldingsValueByAccount(userId, dek, { asOfDate: dayBefore(startDate) });
+      for (const id of ids) {
+        if (accountMeta.get(id)?.isInvestment) byAccount.set(id, atStart.get(id)?.value ?? 0);
+      }
+    }
+    startBalances.set(startDate, byAccount);
+  }
+
   // FX cache shared across goals — most users have ≤3 distinct currencies.
   const fxCache = new Map<string, number>();
   const getFx = async (from: string, to: string): Promise<number> => {
@@ -139,8 +230,14 @@ export async function computeGoalProgress(
     // `goals.currency` is NOT NULL, so this fallback only covers a caller that
     // omits it. USD, never CAD (FINLYNQ-183 — the app-wide default).
     const goalCurrency = (g.currency ?? "USD").toUpperCase();
+    const mode = normalizeProgressMode(g.progressMode);
+    const growth = mode === "growth" && !!g.startDate;
+    const atStart = growth ? startBalances.get(g.startDate as string) : undefined;
     let currentAmount = 0;
+    let balanceNow = 0;
+    let startAmount = 0;
     let linksLiability = false;
+    const links: GoalLinkProgress[] = [];
     for (const accountId of g.accountIds) {
       const meta = accountMeta.get(accountId);
       if (!meta) continue; // account got deleted under us; skip silently
@@ -149,7 +246,46 @@ export async function computeGoalProgress(
         ? holdingsByAccount.get(accountId)?.value ?? 0
         : cashByAccount.get(accountId) ?? 0;
       const fx = await getFx(meta.currency, goalCurrency);
-      currentAmount += valueInAccountCcy * fx;
+      const nowInGoalCcy = valueInAccountCcy * fx;
+      balanceNow += nowInGoalCcy;
+      // Both ends at today's rate, so a currency move alone is not growth.
+      const startInGoalCcy = atStart ? (atStart.get(accountId) ?? 0) * fx : 0;
+      if (atStart) startAmount += startInGoalCcy;
+
+      // What this account counts, in the goal currency: its balance, or (growth
+      // goals) only what changed since the start date. A liability paid down
+      // reads as positive growth on its own, so the debt_payoff flip below is
+      // for balance goals only.
+      const base = growth ? nowInGoalCcy - startInGoalCcy : nowInGoalCcy;
+
+      // GH #462: count only this link's share of it, AFTER the conversion so an
+      // amount allocation is in the goal's currency. Not applied to a liability
+      // in a balance-mode debt_payoff goal: the flip below measures the whole
+      // debt still owed, and "part of a debt" has no paid-off meaning there.
+      const stored = g.allocations?.[accountId] ?? null;
+      const applies = stored != null && !(!growth && g.type === "debt_payoff" && meta.isLiability);
+      const allocation = applies ? stored : null;
+      const counted = allocatedValue(base, allocation);
+      currentAmount += counted;
+
+      const { claim, percent } = linkClaim({
+        allocation,
+        countedInAccountCurrency: fx > 0 ? counted / fx : 0,
+        amountInAccountCurrency: allocation?.kind === "amount" && fx > 0 ? allocation.value / fx : undefined,
+        measuresBalance: !growth,
+      });
+      links.push({
+        accountId,
+        allocationKind: stored?.kind ?? null,
+        allocationValue: stored?.value ?? null,
+        allocationApplied: applies,
+        countedAmount: Math.round(counted * 100) / 100,
+        accountCurrency: meta.currency,
+        accountIsLiability: meta.isLiability,
+        accountBalance: Math.round(valueInAccountCcy * 100) / 100,
+        claim: Math.round(claim * 100) / 100,
+        claimPercent: percent,
+      });
     }
 
     // debt_payoff goals linked to a liability account measure the debt itself:
@@ -159,7 +295,7 @@ export async function computeGoalProgress(
     // no accounts (manual tracking) or one saving toward the payoff in an
     // asset account keeps the ordinary saved-balance rule; inverting those
     // read "nothing owed" and reported them 100% complete on day one.
-    if (g.type === "debt_payoff" && linksLiability) {
+    if (!growth && g.type === "debt_payoff" && linksLiability) {
       const owed = Math.max(-currentAmount, 0);
       currentAmount = Math.max(g.targetAmount - owed, 0);
     }
@@ -168,6 +304,8 @@ export async function computeGoalProgress(
       g.targetAmount > 0
         ? Math.min((currentAmount / g.targetAmount) * 100, 100)
         : 0;
+    // A growth goal whose accounts shrank since the start reads 0%, not negative.
+    const shownProgress = growth ? Math.max(progress, 0) : progress;
     const remaining = Math.max(g.targetAmount - currentAmount, 0);
 
     let monthlyNeeded = 0;
@@ -186,9 +324,13 @@ export async function computeGoalProgress(
     out.set(g.id, {
       goalId: g.id,
       currentAmount: Math.round(currentAmount * 100) / 100,
-      progress: Math.round(progress * 10) / 10,
+      progress: Math.round(shownProgress * 10) / 10,
       remaining: Math.round(remaining * 100) / 100,
       monthlyNeeded,
+      progressMode: growth ? "growth" : "balance",
+      balanceNow: Math.round(balanceNow * 100) / 100,
+      startAmount: growth ? Math.round(startAmount * 100) / 100 : null,
+      links,
     });
   }
 

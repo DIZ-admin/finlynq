@@ -28,10 +28,14 @@ import { registerCategoriesTools } from "./tools/categories";
 import { registerRulesTools } from "./tools/rules";
 import { registerLoansTools } from "./tools/loans";
 import { registerLotsTools } from "./tools/lots";
+import { registerSecurityPricesTools } from "./tools/security-prices";
 import { registerFxTools } from "./tools/fx";
 import { registerSubscriptionsTools } from "./tools/subscriptions";
 import { registerImportsTools } from "./tools/imports";
 import { registerReconcileTools } from "./tools/reconcile";
+import { registerGuidanceTools } from "./tools/guidance";
+import { registerSavedViewsTools } from "./tools/saved-views";
+import { registerCategoryAttributeTools } from "./tools/category-attributes";
 
 // Re-exported for the FINLYNQ-65 / parity regression tests, which import
 // `aggregateHoldings` from this module. The implementation moved to the lib
@@ -68,8 +72,12 @@ export function registerPgTools(
   registerRulesTools(server, ctx);
   registerLoansTools(server, ctx);
   registerLotsTools(server, ctx);
+  registerSecurityPricesTools(server, ctx);
   registerFxTools(server, ctx);
   registerSubscriptionsTools(server, ctx);
   registerImportsTools(server, ctx);
   registerReconcileTools(server, ctx);
+  registerGuidanceTools(server, ctx);
+  registerSavedViewsTools(server, ctx);
+  registerCategoryAttributeTools(server, ctx);
 }
