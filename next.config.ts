@@ -59,7 +59,8 @@ const nextConfig: NextConfig = {
     // CI also runs `tsc --noEmit`; this is defense in depth.
     ignoreBuildErrors: false,
   },
-  serverExternalPackages: ["pg", "pdf-parse", "@napi-rs/canvas"],
+  // Keep Unzipper's optional S3 adapter lazy; statement imports use local buffers.
+  serverExternalPackages: ["pg", "pdf-parse", "@napi-rs/canvas", "exceljs", "unzipper"],
   // Keep runtime data out of the build output (2026-11-10). File tracing can't
   // resolve the dynamic paths built from getUploadsBaseDir() (feedback
   // attachments) or server-logger's pf-server.log, so it globbed the project

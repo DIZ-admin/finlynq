@@ -37,6 +37,9 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
+      - name: Block high and critical production dependency findings
+        run: npm audit --omit=dev --audit-level=high
+
       - name: Build image locally
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
@@ -46,6 +49,23 @@ jobs:
           # Tag as the name docker-compose.yml references so compose uses this
           # local build instead of pulling the published (possibly broken) tag.
           tags: ghcr.io/finlynq/finlynq:latest
+
+      - name: Verify XLSX and ZIP dependencies in standalone image
+        run: |
+          docker run --rm -i --network none --entrypoint node ghcr.io/finlynq/finlynq:latest - <<'JS'
+          const Excel = require('exceljs');
+          const assert = require('node:assert/strict');
+          const unzip = require(require.resolve('unzipper', {paths: [require.resolve('exceljs')]}));
+          (async () => {
+            const book = new Excel.Workbook();
+            book.addWorksheet('EUR').addRow(['Δοκιμή', -12.75]);
+            const data = await book.xlsx.writeBuffer();
+            assert.ok((await unzip.Open.buffer(data)).files.length);
+            const copy = new Excel.Workbook();
+            await copy.xlsx.load(data);
+            assert.equal(copy.getWorksheet('EUR').getCell('B1').value, -12.75);
+          })().catch(() => process.exit(1));
+          JS
 
       - name: Generate throwaway secrets
         run: |
